@@ -107,3 +107,7 @@ providers in T3 Code, T3 carries the transcript over, but not Copilot's own sess
 
 Run `npm test` from the repository root. For implementation details, see the
 [notes for coding agents](AGENTS.md) and the [long-context research](fusion-context-research.md).
+
+## License
+
+[MIT](LICENSE).
