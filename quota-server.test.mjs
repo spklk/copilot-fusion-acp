@@ -138,6 +138,10 @@ test("the server refuses other host names and paths, and reports a failed read",
 });
 
 test("a second server waits for the port and takes over when the first closes", async (t) => {
+  // The server and its retry timer are unref'd; in the adapter, the ACP connection keeps the
+  // process alive while it waits.
+  const alive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(alive));
   const first = await serve(t, fakeSdk());
   const { port } = first.server.address();
   const second = startQuotaServer(fakeSdk(), { port, retryMs: 20 });
