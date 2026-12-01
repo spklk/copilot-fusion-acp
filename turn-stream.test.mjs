@@ -64,8 +64,12 @@ test("shows live command output and edit locations with Copilot's result", async
     { type: "tool.execution_complete", data: { toolCallId: "e1", success: true, fileEdits: [{ path: "notes.txt", kind: "edit" }], result: { content: "Modified 1 file" } } },
     { type: "tool.execution_start", data: { toolCallId: "g1", toolName: "rg", arguments: { pattern: "alpha", path: "." } } },
     { type: "tool.execution_complete", data: { toolCallId: "g1", success: false, error: { message: "boom" } } },
+    { type: "tool.execution_start", data: { toolCallId: "g2", toolName: "grep", arguments: { pattern: "beta", paths: "src" } } },
+    { type: "tool.execution_start", data: { toolCallId: "g3", toolName: "grep", arguments: { pattern: "beta", paths: ["src", "lib"] } } },
+    { type: "tool.execution_start", data: { toolCallId: "g4", toolName: "grep", arguments: { pattern: "beta", path: "lib", paths: "src" } } },
+    { type: "tool.execution_start", data: { toolCallId: "o1", toolName: "custom_tool", arguments: { paths: "src" } } },
   ]);
-  const [start, live1, live2, done, edit, editDone, search, failed] = sent;
+  const [start, live1, live2, done, edit, editDone, search, failed, grep, grepMany, grepBoth, other] = sent;
   assert.deepEqual([start.kind, start.title, start.status], ["execute", "ls", "in_progress"]);
   assert.deepEqual([live1.content[0].content.text, live2.content[0].content.text], ["a\n", "a\nb\n"]);
   assert.equal(done.status, "completed");
@@ -74,6 +78,14 @@ test("shows live command output and edit locations with Copilot's result", async
   assert.deepEqual(editDone.locations, [{ path: join(cwd, "notes.txt") }]);
   assert.deepEqual(editDone.content, [{ type: "content", content: { type: "text", text: "Modified 1 file" } }]);
   assert.deepEqual([search.kind, search.title], ["search", "Searching for 'alpha'"]);
+  assert.deepEqual(search.rawInput, { pattern: "alpha", path: "." });
+  // T3 names a search's folder from `path`; Copilot's grep calls it `paths`.
+  assert.deepEqual(grep.rawInput, { pattern: "beta", paths: "src", path: "src" });
+  assert.deepEqual(grep.locations, [{ path: join(cwd, "src") }]);
+  assert.deepEqual(grepMany.rawInput, { pattern: "beta", paths: ["src", "lib"] });
+  assert.deepEqual(grepMany.locations, [{ path: join(cwd, "src") }, { path: join(cwd, "lib") }]);
+  assert.deepEqual(grepBoth.rawInput, { pattern: "beta", path: "lib", paths: "src" });
+  assert.deepEqual(other.rawInput, { paths: "src" });
   assert.deepEqual([failed.status, failed.content[0].content.text], ["failed", "boom"]);
 });
 

@@ -39,7 +39,9 @@ function describeTool(data, cwd) {
   if (readTools.has(name)) return { kind: "read", title: path ? `Viewing ${path}` : data.toolTitle ?? name, ...(path && { locations: [{ path }] }) };
   if (searchTools.has(name)) {
     const where = [args.path, args.paths].flat().filter((value) => typeof value === "string").map((value) => ({ path: resolvePath(cwd, value) }));
-    return { kind: "search", title: args.pattern ? `Searching for '${args.pattern}'` : data.toolTitle ?? name, ...(where.length && { locations: where }) };
+    // T3 labels a search "Searched X in <folder>" from `path` in the raw input; Copilot's grep names it `paths`.
+    const rawInput = typeof args.paths === "string" && args.path === undefined ? { ...args, path: args.paths } : undefined;
+    return { kind: "search", title: args.pattern ? `Searching for '${args.pattern}'` : data.toolTitle ?? name, ...(where.length && { locations: where }), ...(rawInput && { rawInput }) };
   }
   if (editTools.has(name)) {
     const paths = editPaths(args, cwd);
