@@ -402,14 +402,42 @@ test("forwards URL requests to a client that shows links but not forms", async (
 
 test("recreates a never-prompted session safely when its model is gone or lacks long context", async (t) => {
   const missing = new Map([["gone", { model: "retired-model", prompted: false }], ["short", { model: "gpt-6-luna", contextTier: "long_context", prompted: false }]]);
-  const { api, created } = await harness(t, {
-    sessions: [fakeSession()], saved: missing,
+  const { api, created, updates } = await harness(t, {
+    sessions: [fakeSession(), fakeSession()], saved: missing,
     resume: async () => { throw new Error("Session not found"); },
   });
-  await assert.rejects(api.request("session/load", { ...workspace, sessionId: "gone" }), (error) =>
-    error.code === -32603 && /no longer available/.test(error.message));
+  const gone = await api.request("session/load", { ...workspace, sessionId: "gone" });
+  assert.deepEqual(gone.configOptions.slice(0, 2).map(({ currentValue }) => currentValue), ["fusion", "standard"]);
+  for (let i = 0; i < 5 && !updates.length; i += 1) await tick();
+  assert.equal(updates.at(-1).title, "retired-model is no longer available");
   await api.request("session/load", { ...workspace, sessionId: "short" });
-  assert.equal(created[0].inference.contextTier, "default");
+  assert.equal(created[1].inference.contextTier, "default");
+});
+
+test("opens a session whose model left the catalog on Fusion Standard and says so", async (t) => {
+  const session = fakeSession();
+  session.model = { modelId: "retired-model" };
+  session.getEvents = async () => [{ type: "session.start", data: { selectedModel: "retired-model" } }];
+  const saved = new Map([["s1", { model: "retired-model", prompted: true }]]);
+  const { api, updates } = await harness(t, { sessions: [], saved, resume: async () => session });
+  const loaded = await api.request("session/load", { ...workspace, sessionId: "s1" });
+  assert.deepEqual(loaded.configOptions.slice(0, 2).map(({ currentValue }) => currentValue), ["fusion", "standard"]);
+  assert.equal(session.switches.at(-1).model, "fusion");
+  assert.equal(saved.get("s1").model, "fusion");
+  for (let i = 0; i < 5 && !updates.length; i += 1) await tick();
+  assert.equal(updates.at(-1).title, "retired-model is no longer available");
+});
+
+test("replays a turn's separate replies with the paragraph break the live stream gives them", async (t) => {
+  const session = fakeSession();
+  session.getEvents = async () => [
+    { type: "user.message", data: { content: "Build it" } },
+    { type: "assistant.message", data: { content: "I'll run the build first." } },
+    { type: "assistant.message", data: { content: "The build passes." } },
+  ];
+  const { api, updates } = await harness(t, { sessions: [], resume: async () => session });
+  await api.request("session/load", { ...workspace, sessionId: "s1" });
+  assert.deepEqual(updates.map(({ content }) => content.text), ["Build it", "I'll run the build first.", "\n\nThe build passes."]);
 });
 
 test("closing waits for updates that arrived between turns", async (t) => {

@@ -84,6 +84,12 @@ An interrogate run (Claude Opus 5.5 and GPT-6.2 Sol, on 0.5.3) added these rules
 - The final answer is compared with the last unbroken answer block, ignoring only trailing
   whitespace.
 - Failed permission and question requests log only the client's error code, never its text.
+- A session whose saved model left the catalog (retired, or disabled by policy) opens on
+  Copilot Fusion Standard with a failed card naming the model, instead of failing every load.
+- Replayed history puts a paragraph break between consecutive messages of one kind, as the
+  live stream does.
+- When only the context tier or reasoning effort changed, the warning card says so and lists
+  the selected and the reported settings.
 - A session's streams share one update queue and all cross-turn state, and generated card IDs
   carry a random prefix per opened session, because T3 keeps cards from before a reconnect.
 - Plain Auto has no Auto preference at all (live: no `autoTier` after a turn,

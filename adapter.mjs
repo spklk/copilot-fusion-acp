@@ -283,8 +283,8 @@ function runsOptions(state, current) {
 // A Fusion tier just selected is pending until the next prompt commits it. Plain Auto has no Auto
 // preference at all (seen live: no `autoTier` once committed, `pendingAutoTier: null` while
 // returning to it), so a non-Fusion preference such as `efficiency` is not plain Auto either.
-function runsSelection(state, current) {
-  if (!runsOptions(state, current)) return false;
+const runsSelection = (state, current) => runsOptions(state, current) && runsModel(state, current);
+function runsModel(state, current) {
   if (state.model === "fusion") return runtimeTier(current) === state.fusionTier;
   if (state.model === "auto") {
     const preference = current.pendingAutoTier !== undefined ? current.pendingAutoTier : current.autoTier;
@@ -314,7 +314,33 @@ async function requireManualPermissions(session) {
   }
 }
 
-const unavailable = (model) => failure(`The session's model (${model}) is no longer available.`);
+// What the runtime reports, in the terms of the picker.
+const describeRuntime = (state, current) => [
+  current.modelId === "auto" && runtimeTier(current) ? `Copilot Fusion ${tierLabels[runtimeTier(current)]?.name ?? runtimeTier(current)}` : current.modelId,
+  supportsLongContext(state) && `context ${current.contextTier ?? "default"}`,
+  effectiveReasoningEffort(state) && current.reasoningEffort && `reasoning effort ${current.reasoningEffort}`,
+].filter(Boolean).join(", ");
+const describeSettings = (state) => [
+  describeSelection(state),
+  supportsLongContext(state) && `context ${state.contextTier}`,
+  effectiveReasoningEffort(state) && `reasoning effort ${effectiveReasoningEffort(state)}`,
+].filter(Boolean).join(", ");
+// A model can leave the catalog (retired, or disabled by policy) while Copilot keeps the
+// conversation, so the session opens on Fusion Standard instead of failing for good.
+const replaceRetiredModel = (state) => {
+  if (state.catalog.has(state.model)) return undefined;
+  const retired = state.model;
+  Object.assign(state, { model: "fusion", fusionTier: "standard", reasoningEffort: undefined });
+  return retired;
+};
+const noticeRetired = (client, sessionId, state, retired) => client.notify("session/update", {
+  sessionId,
+  update: {
+    sessionUpdate: "tool_call", toolCallId: `notice:${state.streams.next()}`, kind: "think", status: "failed",
+    title: `${retired} is no longer available`,
+    content: [{ type: "content", content: { type: "text", text: "This session now uses Copilot Fusion Standard. Choose another model from the model menu." } }],
+  },
+});
 // Resolves with undefined once `signal` aborts, so a slow runtime call cannot hold Cancel or Close.
 const unlessCancelled = (signal, promise) => new Promise((resolve, reject) => {
   const stop = () => resolve(undefined);
@@ -416,7 +442,6 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
   const create = async ({ params, client }, sessionId, saved) => {
     const state = await newState(params);
     if (saved) {
-      if (!state.catalog.has(saved.model)) throw unavailable(saved.model);
       Object.assign(state, {
         model: saved.model,
         fusionTier: tiers.includes(saved.fusionTier) ? saved.fusionTier : "standard",
@@ -424,6 +449,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       });
       state.reasoningEffort = effectiveReasoningEffort(state, state.model, saved.reasoningEffort);
     }
+    const retired = replaceRetiredModel(state);
     const options = makeSessionOptions(params, state, client, noTools, elicitation);
     try {
       state.session = await sdk.createSession({
@@ -449,6 +475,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       console.error("Could not save the model selection:", error.message));
     listen(state, client, state.session.sessionId);
     sessions.set(state.session.sessionId, state);
+    if (retired) await noticeRetired(client, state.session.sessionId, state, retired);
     return { ...(sessionId ? {} : { sessionId: state.session.sessionId }), ...config(state) };
   };
   const load = async ({ params, client }) => {
@@ -482,7 +509,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       state.contextTier = contextTiers.some(({ value }) => value === contextTierSaved) ? contextTierSaved : "default";
       state.reasoningEffort = effectiveReasoningEffort(state, state.model, saved?.reasoningEffort ?? current.reasoningEffort);
       state.prompted = true;
-      if (!state.catalog.has(state.model)) throw unavailable(state.model);
+      const retired = replaceRetiredModel(state);
       const contextTier = contextTierFor(state);
       if (active.model !== state.model ||
         (state.model === "fusion" && active.fusionTier !== state.fusionTier) ||
@@ -493,13 +520,22 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
           state.drifted = true;
         });
       }
+      // Consecutive messages of one kind get the paragraph break the live stream gives them.
+      let previous;
       for (const event of events) {
         if (event.agentId || (event.type !== "user.message" && event.type !== "assistant.message")) continue;
         const text = event.data.content;
         if (typeof text === "string" && text) {
-          await notifyText(client, params.sessionId, event.type === "user.message" ? "user_message_chunk"
-            : isReview(event.data.fusion) ? "agent_thought_chunk" : "agent_message_chunk", text);
+          const kind = event.type === "user.message" ? "user_message_chunk"
+            : isReview(event.data.fusion) ? "agent_thought_chunk" : "agent_message_chunk";
+          await notifyText(client, params.sessionId, kind, previous === kind && kind !== "user_message_chunk" ? `\n\n${text}` : text);
+          previous = kind;
         }
+      }
+      if (retired) {
+        await noticeRetired(client, params.sessionId, state, retired);
+        await selections.write(params.sessionId, selectionOf(state)).catch((error) =>
+          console.error("Could not save the model selection:", error.message));
       }
       releaseHeld(state, client, params.sessionId, events);
     } catch (error) {
@@ -537,7 +573,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     elicitation = { form: !!asks?.form, url: !!asks?.url };
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.4" },
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.5" },
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
@@ -684,9 +720,12 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (cancel.signal.aborted) return await cancelled();
       if (current && !runsSelection(state, current)) {
         state.drifted = true;
-        stream.notice(`Copilot switched away from ${label} during this turn`, [
-          `Copilot reported ${current.modelId === "auto" && current.fusionTier ? `Copilot Fusion (${current.fusionTier})` : current.modelId}.`,
-          `${label} is selected again for the next turn.`,
+        stream.notice(runsModel(state, current)
+          ? `Copilot changed the settings of ${label} during this turn`
+          : `Copilot switched away from ${label} during this turn`, [
+          `Selected: ${describeSettings(state)}.`,
+          `Copilot reported: ${describeRuntime(state, current)}.`,
+          "Your selection is applied again before the next prompt.",
         ], "failed");
       }
       if (tier && tier !== "standard" && (routing?.syntheticModel !== routingIds[tier] || routing.outcome !== "completed")) {
