@@ -23,79 +23,27 @@ Read `README.md` first. Facts below are not obvious from the code.
   form support, `ask_user` stays off. T3 answers through `t3_pending_request`, which is also
   how an agent can answer a test question.
 
-## Permission boundaries
-- Create and resume both request manual permission mode. Confirm the runtime's effective
-  mode before replaying or accepting prompts; resume can otherwise restore a bypass mode.
-- No-tools mode filters the tool catalog and suppresses MCP configuration and startup
-  separately. A tool allowlist does not stop MCP processes or authentication.
-- Edit updates report the paths and results from Copilot. Do not read those paths in the
-  adapter; its filesystem access can differ from the runtime's.
+## Checks
+- `npm test` runs the unit and lifecycle tests. CI (`.github/workflows/test.yml`) runs them on
+  macOS, Linux and Windows, and checks the lifecycle model with TLC.
+- A change to session opening, the first prompt or Cancel keeps
+  `verification/lifecycle/Lifecycle.tla` true. Check it with the `statechart` skill, passing
+  `--config Lifecycle.cfg` and `--view lifecycle-view.mjs`; all four invariants must hold.
+- After a live turn, `npm run inspect -- <sessionId>` prints what Copilot recorded for the
+  session (settings, model changes, Fusion and Auto routing, context window) and the saved
+  selection.
 
-## Backlog
-None open. Items 1–10 agreed on 2026-11-30 (Fusion phases, model changes, recommendations,
-notices, compaction, subagent errors, tool progress, skills and hooks, intent, questions) are done.
+## Reviewing
+Apply every rule in `CODING_STANDARDS.md` to the diff.
 
-## Adversarial review (2026-11-30)
-Four reviewers (GPT-6.1 Sol, a lifecycle and an installation reviewer, GPT-6 Astra) found about
-20 problems; all are fixed in 0.5.0 with regression tests (`adapter-lifecycle.test.mjs`, the
-later tests in `turn-stream.test.mjs`), except:
-- "High then Long context leaves the runtime at default": a false alarm. `model.getCurrent()`
-  reports the committed tier before the first prompt; a live High→Long turn reported 872K.
-- Per-turn token usage: sent in the prompt response, but T3 Nightly 0.1.14 only records it for
+## Known gaps
+- Per-turn token usage is sent in the prompt response, but T3 Nightly 0.1.14 records it only for
   providers flagged `reportsPerTurnPromptUsage`, which its Copilot integration is not.
-- The Windows `copilot.cmd` handling is untested on Windows.
-Design rules that came out of it: final replies are checked by delivered text at the end of a
-turn; root and subagent events are kept apart (`agentId`); one session listener outlives turns;
-Copilot errors use JSON-RPC -32603 with `data.details` (T3 restarts lost sessions on that).
-
-A fifth review (GPT-6 Neon, on 0.5.0) found about 25 smaller problems, fixed in 0.5.1. Rules from it:
-- ACP tool call IDs must be unique per session: T3 keys cards by session and `toolCallId`, with
-  no turn number. Counters and cross-turn tool state live in `createSessionStreams()`.
-- Outgoing ACP requests are withdrawn with `{ cancellationSignal, stopWaitingOnCancel: true }`;
-  this ACP SDK ignores a `signal` option.
-- After a cold resume `model.getCurrent()` omits `fusionTier` and reports only `autoTier`
-  (seen live); a pending tier, including null for plain Auto, replaces the committed one.
-Not changed: a background subagent's permission request after its parent turn ends is still
-rejected; whether T3 shows a request outside a running turn is untested.
-
-A sixth review (GPT-6 Astra, on 0.5.1) found 15 more, fixed in 0.5.2. Rules from it:
-- Model changes go through `rpc.model.switchTo()`, never the SDK's `setModel()`, which drops the
-  result. `status: "confirmation_required"` means Copilot did not switch (the conversation exceeds
-  the target's context window); the adapter refuses with an explanation and never compacts.
-- A saved selection's `prompted: false` is the only evidence that a session may be recreated
-  under its ID when Copilot cannot find it; it is set to true before the first prompt is sent.
-  Selections saved before 0.5.2 lack it, so a never-prompted session from then cannot reopen.
-  The first prompt is sent only after `prompted: true` is saved and only if no Cancel arrived
-  meanwhile; a failed save refuses the prompt (0.5.3). `verification/lifecycle/Lifecycle.tla`
-  models this. Check it with the `statechart` skill, passing `--config Lifecycle.cfg` and
-  `--view lifecycle-view.mjs`; all four invariants must hold. A first prompt cancelled after
-  its record was saved resets it to `prompted: false`, since Copilot never stored the session.
-
-An interrogate run (Claude Opus 5.5 and GPT-6.2 Sol, on 0.5.3) added these rules in 0.5.4:
-- A model change is saved before Copilot switches, and refused if the save fails; if the switch
-  fails, the previous selection is saved back. The picker, the saved selection and Copilot agree.
-- A deferred switch (`deferred: true`) is not applied yet; the next prompt checks again.
-- The model check before and after a turn also compares context tier and reasoning effort, but
-  only where the adapter sets them explicitly, so a restore can put them back.
-- A reopened session listens before it reads history; live events are held during the replay
-  and sent afterwards unless the snapshot already had them (matched by event `id`).
-- Model checks stop waiting when Cancel arrives, so a silent runtime cannot hold Cancel or Close.
-- A turn that ends in an error still shows the last committed root message.
-- The final answer is compared with the last unbroken answer block, ignoring only trailing
-  whitespace.
-- Failed permission and question requests log only the client's error code, never its text.
-- A session whose saved model left the catalog (retired, or disabled by policy) opens on
-  Copilot Fusion Standard with a failed card naming the model, instead of failing every load.
-- Replayed history puts a paragraph break between consecutive messages of one kind, as the
-  live stream does.
-- When only the context tier or reasoning effort changed, the warning card says so and lists
-  the selected and the reported settings.
-- A session's streams share one update queue and all cross-turn state, and generated card IDs
-  carry a random prefix per opened session, because T3 keeps cards from before a reconnect.
-- Plain Auto has no Auto preference at all (live: no `autoTier` after a turn,
-  `pendingAutoTier: null` before it).
-- Every question or permission request is withdrawn when its turn ends or when Copilot sends
-  `permission.completed` / `elicitation.completed` for it.
+- The Windows launcher (`bin/copilot.cmd`) is untested on Windows; CI runs only the tests there.
+- A background subagent's permission request after its parent turn ends is rejected; whether T3
+  shows a request outside a running turn is untested.
+- Copilot's events do not show which Fusion tier ran: `session.fusion_resolved` reports
+  `policy: "standard"` in every session observed so far, all of them selected at High.
 
 ## Local notes
 If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds

@@ -1,0 +1,61 @@
+# Coding standards
+
+Apply every rule to the diff under review. Each rule prevents a bug that an earlier review found.
+Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
+
+## ACP protocol
+- Tool call IDs are unique per session. T3 keys cards by session and `toolCallId`, with no turn
+  number, and keeps cards from before a reconnect: counters and cross-turn tool state live in
+  `createSessionStreams()`, and generated card IDs carry a random prefix per opened session.
+- Outgoing ACP requests are withdrawn with `{ cancellationSignal, stopWaitingOnCancel: true }`;
+  this ACP SDK ignores a `signal` option.
+- Copilot errors reach the client as JSON-RPC -32603 with `data.details`; T3 restarts lost
+  sessions on that.
+- Every question or permission request is withdrawn when its turn ends, or when Copilot sends
+  `permission.completed` / `elicitation.completed` for it.
+- Failed permission and question requests log only the client's error code, never its text.
+
+## Permissions
+- Create and resume both request manual permission mode. Confirm the runtime's effective mode
+  before replaying or accepting prompts; resume can otherwise restore a bypass mode.
+- No-tools mode filters the tool catalog and suppresses MCP configuration and startup
+  separately. A tool allowlist does not stop MCP processes or authentication.
+- Edit updates report the paths and results from Copilot. The adapter never reads those paths;
+  its filesystem access can differ from the runtime's.
+
+## Model selection
+- Model changes go through `rpc.model.switchTo()`, never the SDK's `setModel()`, which drops the
+  result. `status: "confirmation_required"` means Copilot did not switch (the conversation exceeds
+  the target's context window): refuse with an explanation, and leave compaction to the user.
+- A deferred switch (`deferred: true`) is not applied yet; the next prompt checks again.
+- A model change is saved before Copilot switches, and refused if the save fails; if the switch
+  fails, the previous selection is saved back. The picker, the saved selection and Copilot agree.
+- The checks before and after a turn compare context tier and reasoning effort only where the
+  adapter sets them explicitly, so a restore can put them back. When only those differ, the
+  warning card says so and lists the selected and the reported settings.
+- `model.getCurrent()` (*live*): before the first prompt it reports the committed tier; after a
+  cold resume it omits `fusionTier` and reports only `autoTier`; a pending tier, including null
+  for plain Auto, replaces the committed one. Plain Auto has no Auto preference at all: no
+  `autoTier` after a turn, `pendingAutoTier: null` before it.
+- A session whose saved model left the catalog (retired, or disabled by policy) opens on Copilot
+  Fusion Standard with a failed card naming the model, instead of failing every load.
+
+## Session lifecycle
+- A saved selection's `prompted: false` is the only evidence that a session may be recreated
+  under its ID when Copilot cannot find it. The first prompt is sent only after `prompted: true`
+  is saved and only if no Cancel arrived meanwhile; a failed save refuses the prompt; a first
+  prompt cancelled after its record was saved resets it to `prompted: false`. Selections saved
+  before 0.5.2 lack the field, so a never-prompted session from then cannot reopen. Changes here
+  keep `verification/lifecycle/Lifecycle.tla` true (see `AGENTS.md`, Checks).
+- A reopened session listens before it reads history; live events are held during the replay and
+  sent afterwards unless the snapshot already had them (matched by event `id`).
+- Replayed history puts a paragraph break between consecutive messages of one kind, as the live
+  stream does.
+- One session listener outlives turns; a session's streams share one update queue and all
+  cross-turn state. Root and subagent events are kept apart by `agentId`.
+- Model checks stop waiting when Cancel arrives, so a silent runtime cannot hold Cancel or Close.
+
+## Final answers
+- The final reply is checked by delivered text at the end of a turn: it is compared with the last
+  unbroken answer block, ignoring only trailing whitespace.
+- A turn that ends in an error still shows the last committed root message.
