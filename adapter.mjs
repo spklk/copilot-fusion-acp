@@ -409,6 +409,8 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (!event.agentId && event.type === "session.fusion_completed") turn.routing = event.data;
       if (!event.agentId && event.type === "tool.execution_start" && event.data?.toolName === "ask_user") state.askUserToolCallId = event.data.toolCallId;
       if (event.type === "tool.execution_complete" && event.data.toolCallId === state.askUserToolCallId) state.askUserToolCallId = undefined;
+      if (!event.agentId && event.type === "user.message") turn.asked = true;
+      if (!event.agentId && event.type === "assistant.idle" && turn.asked) turn.agentIdle?.(event.data ?? {});
     }
     const stream = turn?.stream ?? (state.idle ??= createTurnStream({
       client, sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
@@ -573,7 +575,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     elicitation = { form: !!asks?.form, url: !!asks?.url };
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.5" },
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.6" },
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
@@ -698,9 +700,17 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         }
       }
       if (cancel.signal.aborted) return await cancelled();
+      // Copilot defers session.idle, and with it sendAndWait, while a shell command or agent it moved
+      // to the background is still running. The reply is complete once the main agent goes idle, so
+      // the turn ends there; the background work's later events arrive between turns.
+      const agentIdle = new Promise((resolve) => { state.turn.agentIdle = resolve; }).then(({ aborted }) => {
+        if (aborted) throw new Error("The requested run was aborted before completion.");
+        const message = stream.lastMessage();
+        return message ? { data: message } : undefined;
+      });
       let result;
       try {
-        result = await state.session.sendAndWait({ prompt }, turnTimeoutMs);
+        result = await Promise.race([state.session.sendAndWait({ prompt }, turnTimeoutMs), agentIdle]);
       } catch (error) {
         // The SDK's timeout ends the wait, not the work.
         if (!/^Timeout after/.test(error.message)) throw error;

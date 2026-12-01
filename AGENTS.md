@@ -42,8 +42,9 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
 - Per-turn token usage is sent in the prompt response, but T3 Nightly 0.1.14 records it only for
   providers flagged `reportsPerTurnPromptUsage`, which its Copilot integration is not.
 - The Windows launcher (`bin/copilot.cmd`) is untested on Windows; CI runs only the tests there.
-- A background subagent's permission request after its parent turn ends is rejected; whether T3
-  shows a request outside a running turn is untested.
+- Work that continues after its turn ends (a background subagent, or the agent resuming when a
+  background shell finishes) has its permission requests rejected; whether T3 shows requests or
+  messages outside a running turn is untested.
 
 ## Local notes
 If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds

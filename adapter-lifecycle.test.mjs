@@ -795,3 +795,49 @@ test("does not log the client's error text for a failed permission request", asy
   assert.deepEqual(decision, { kind: "reject" });
   assert.ok(errors.mock.calls.length > 0 && errors.mock.calls.every(({ arguments: args }) => !args.join(" ").includes("SECRET")));
 });
+
+test("ends the turn when the main agent goes idle while a background shell keeps Copilot busy", async (t) => {
+  const prompts = [];
+  const session = fakeSession({ turn: (s, prompt) => {
+    prompts.push(prompt);
+    if (prompts.length > 1) return reply("Next reply");
+    s.emit({ type: "user.message", data: { content: prompt } });
+    s.emit({ type: "assistant.message", data: { messageId: "m1", content: "Please sign in." } });
+    s.emit({ type: "assistant.idle", data: {} });
+    return new Promise(() => {}); // session.idle waits for the background shell
+  } });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const first = await api.request("session/prompt", { sessionId, prompt: text("Run the scan") });
+  assert.equal(first.stopReason, "end_turn");
+  assert.ok(updates.some(({ sessionUpdate, content }) => sessionUpdate === "agent_message_chunk" && content.text.includes("Please sign in.")));
+  const second = await api.request("session/prompt", { sessionId, prompt: text("Signed in") });
+  assert.equal(second.stopReason, "end_turn");
+  assert.deepEqual(prompts, ["Run the scan", "Signed in"]);
+});
+
+test("ignores the main agent going idle before the turn's own message starts", async (t) => {
+  const session = fakeSession({ turn: async (s, prompt) => {
+    s.emit({ type: "assistant.idle", data: {} }); // left over from earlier background work
+    await tick();
+    s.emit({ type: "user.message", data: { content: prompt } });
+    s.emit({ type: "assistant.message", data: { messageId: "m", content: "Final reply" } });
+    return reply("Final reply");
+  } });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const result = await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.equal(result.stopReason, "end_turn");
+  assert.ok(updates.some(({ sessionUpdate, content }) => sessionUpdate === "agent_message_chunk" && content.text.includes("Final reply")));
+});
+
+test("reports a run that Copilot aborted on its own when the main agent goes idle", async (t) => {
+  const session = fakeSession({ turn: (s, prompt) => {
+    s.emit({ type: "user.message", data: { content: prompt } });
+    s.emit({ type: "assistant.idle", data: { aborted: true } });
+    return new Promise(() => {});
+  } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /aborted before completion/);
+});

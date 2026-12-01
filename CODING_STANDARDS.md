@@ -54,6 +54,11 @@ Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
 - One session listener outlives turns; a session's streams share one update queue and all
   cross-turn state. Root and subagent events are kept apart by `agentId`.
 - Model checks stop waiting when Cancel arrives, so a silent runtime cannot hold Cancel or Close.
+- A turn ends when the main agent goes idle: a root `assistant.idle` after the turn's own
+  `user.message`. Copilot defers `session.idle`, and with it `sendAndWait`, while a shell command or
+  agent it moved to the background still runs; waiting for it kept the turn open after T3 had
+  ended it, so the next prompt was refused as busy. The background work's later events arrive
+  between turns.
 
 ## Final answers
 - The final reply is checked by delivered text at the end of a turn: it is compared with the last
