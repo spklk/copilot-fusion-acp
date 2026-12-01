@@ -56,10 +56,13 @@ heading on T3 Code's **Usage → Limits** page, name your plan and the credits u
 "Copilot Enterprise · 4,407 / 113,000 credits used". T3 Code draws HTTP sources on that page as
 text rows rather than bars, and titles them with the source's label, which defaults to
 `127.0.0.1:41487`; give the source a label such as "Copilot" to change it. If the section is missing, turn on **Usage limits** in the thread details menu.
-Unlimited quotas are not shown. T3 Code reads the source every few minutes, but only an adapter
-that is running can answer. Until T3 Code starts one, for example after a restart before you open
-a Copilot thread, the section stays empty. Only one adapter process answers at a time; the
-others take over within a minute when it exits. The endpoint
+Unlimited quotas are not shown. T3 Code reads the source every few minutes, but only a running
+adapter can answer, and T3 Code runs one for each open Copilot session. It stops a session's
+adapter when you archive or settle the thread, after 30 minutes without activity, and when
+T3 Code quits. While no session runs, the section stays empty and **Usage → Limits** reports
+"Could not read the HTTP quota source". Only one adapter answers at a time; another takes over
+within seconds when it exits. An adapter that is still running keeps serving the code it started
+with, so after an update, the new code answers once the older adapters have stopped. The endpoint
 listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`.
 
 ## Configuration

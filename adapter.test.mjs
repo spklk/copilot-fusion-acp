@@ -295,6 +295,18 @@ test("asks the user through ACP elicitation when the client can show forms", asy
   }]);
 });
 
+test("tells the host who the client is when it initializes", async (t) => {
+  const seen = [];
+  const app = new ClientApp();
+  const connection = app.connect(fusionAgent({ listModels: async () => [] }, {
+    selections: { read: async () => {}, write: async () => {} },
+    onInitialize: (info) => seen.push(info),
+  }));
+  t.after(() => connection.close());
+  await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "t3-code-provider-test", version: "1" } });
+  assert.deepEqual(seen, [{ clientInfo: { name: "t3-code-provider-test", version: "1" } }]);
+});
+
 test("leaves ask_user off when the client cannot show forms", async (t) => {
   const { api, options } = await fixture(t);
   await api.request("session/new", workspace);

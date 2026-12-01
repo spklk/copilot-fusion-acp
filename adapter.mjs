@@ -379,7 +379,7 @@ async function setModel(session, state, model = state.model, contextTier = conte
   return result;
 }
 
-export function fusionAgent(sdk, { selections, noTools = false, trace = () => {} }) {
+export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}, onInitialize = () => {} }) {
   const sessions = new Map();
   const agent = new AgentApp();
   let extEvents = new Set();
@@ -596,6 +596,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     extEvents = new Set(Array.isArray(requested) ? requested.filter((type) => typeof type === "string") : []);
     const asks = params.clientCapabilities?.elicitation;
     elicitation = { form: !!asks?.form, url: !!asks?.url };
+    onInitialize({ clientInfo: params.clientInfo });
     return {
       protocolVersion: PROTOCOL_VERSION,
       agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.6" },

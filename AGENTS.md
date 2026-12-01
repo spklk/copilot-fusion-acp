@@ -18,7 +18,10 @@ Read `README.md` first. Facts below are not obvious from the code.
   provider instance named by its `providerInstanceId`, and drops them when a read fails (it keeps
   last good readings only for `cliproxy` sources). `account.getQuota`'s `resetDate` is the
   time of the reading (live, SDK 2.0.4); the reset date is `quota_reset_date_utc` of
-  `account.getCurrentAuth().authInfo.copilotUser`.
+  `account.getCurrentAuth().authInfo.copilotUser`. T3 starts one adapter process per thread
+  session (stopped on archive, settle, 30 minutes idle, or quit), plus short-lived helpers that
+  initialize as `t3-code-provider-test`, `-provider-probe`, `-session-manager` or
+  `-provider-auth`; those never start the quota server.
 - Event shapes: `copilot --acp` is the reference for ACP output; capture it with a raw
   stdio client before changing a mapping, rather than guessing.
 

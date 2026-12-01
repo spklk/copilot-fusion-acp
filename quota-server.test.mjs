@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
 import { test } from "node:test";
-import { quotaAccount, quotaPort, quotaReader, quotaResponse, startQuotaServer } from "./quota-server.mjs";
+import { quotaAccount, quotaPort, quotaReader, quotaResponse, servesQuota, startQuotaServer } from "./quota-server.mjs";
 
 // Shapes from a live `account.getQuota` and `account.getCurrentAuth` (SDK 2.0.4).
 const snapshots = {
@@ -115,6 +115,15 @@ test("a failed read serves the last good reading, and fails only without one", a
   time = 60_000;
   assert.deepEqual(await read(), good);
   await assert.rejects(quotaReader(sdk)(), /offline/);
+});
+
+test("T3's short-lived helper processes do not serve the quota; threads and other clients do", () => {
+  for (const name of ["t3-code-provider-test", "t3-code-provider-probe", "t3-code-session-manager", "t3-code-provider-auth"]) {
+    assert.equal(servesQuota({ name, version: "1" }), false);
+  }
+  assert.equal(servesQuota({ name: "t3-code", version: "1" }), true);
+  assert.equal(servesQuota({ name: "zed" }), true);
+  assert.equal(servesQuota(undefined), true);
 });
 
 test("the port defaults, can be turned off, and an invalid value turns the endpoint off", () => {

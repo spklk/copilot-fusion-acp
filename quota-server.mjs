@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 
 export const DEFAULT_QUOTA_PORT = 41487;
 const CACHE_MS = 60_000;
-const RETRY_LISTEN_MS = 60_000;
+const RETRY_LISTEN_MS = 5_000;
 const LABELS = { premium_interactions: "Premium requests", chat: "Chat", completions: "Completions" };
 
 const validDate = (value) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined);
@@ -91,6 +91,12 @@ export function quotaReader(sdk, { now = Date.now } = {}) {
   };
 }
 
+// T3 also starts the adapter for short tasks (provider checks, sign-in, session listing and
+// titles) under these client names. Such a process exits within seconds; holding the port would
+// leave it unanswered until another adapter's retry.
+const T3_HELPER_CLIENTS = new Set(["t3-code-provider-test", "t3-code-provider-probe", "t3-code-session-manager", "t3-code-provider-auth"]);
+export const servesQuota = (clientInfo) => !T3_HELPER_CLIENTS.has(clientInfo?.name);
+
 // Only local names are answered, so a web page cannot read the quota through DNS rebinding.
 const localHost = (host, port) => ["127.0.0.1", "localhost", "[::1]"].some((name) => host === `${name}:${port}`);
 
@@ -104,8 +110,8 @@ export function quotaPort(value, log = () => {}) {
   return undefined;
 }
 
-// Each adapter process tries the port. While another holds it, this one retries, so the source
-// stays up as long as any adapter runs.
+// Each adapter process that serves a client's sessions tries the port. While another holds it,
+// this one retries every few seconds, so the source stays up as long as any such adapter runs.
 export function startQuotaServer(sdk, { port, host = "127.0.0.1", log = () => {}, retryMs = RETRY_LISTEN_MS } = {}) {
   const readAccount = quotaReader(sdk);
   const server = createServer(async (request, response) => {
