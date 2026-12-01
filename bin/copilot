@@ -1,0 +1,23 @@
+#!/bin/sh
+# T3 Code enables its Copilot integration only for a launcher named copilot.
+node="${COPILOT_FUSION_NODE:-}"
+if [ -z "$node" ]; then
+  node="$(command -v node 2>/dev/null)"
+fi
+for candidate in /opt/homebrew/bin/node /usr/local/bin/node; do
+  [ -n "$node" ] && break
+  [ -x "$candidate" ] && node="$candidate"
+done
+if [ -z "$node" ]; then
+  echo "copilot-fusion-acp: Node.js not found; set COPILOT_FUSION_NODE to its path." >&2
+  exit 127
+fi
+self="$0"
+while [ -L "$self" ]; do
+  target="$(readlink "$self")"
+  case "$target" in
+    /*) self="$target" ;;
+    *) self="$(dirname "$self")/$target" ;;
+  esac
+done
+exec "$node" "$(dirname "$self")/../agent.mjs" "$@"

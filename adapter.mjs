@@ -1,0 +1,679 @@
+import { AgentApp, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
+import { COPILOT_META_KEY, createSessionStreams, createTurnStream, isReview } from "./turn-stream.mjs";
+
+const tiers = ["standard", "high", "max"];
+const tierLabels = {
+  standard: { name: "Standard", description: "Balanced routing and cost" },
+  high: { name: "High", description: "HydraFusion cascade routing" },
+  max: { name: "Max", description: "Maximum HydraFusion routing" },
+};
+const routingIds = { standard: "balance", high: "hydrafusion", max: "hydrafusion-max" };
+const turnTimeoutMs = 30 * 60 * 1000;
+const legacyTier = (id) => tiers.find((tier) => `fusion-${tier}` === id);
+const tierForRoutingId = (id) => tiers.find((tier) => routingIds[tier] === id);
+const fusionEntry = { name: "Copilot Fusion", longContext: true, efforts: [] };
+const contextTiers = [
+  { value: "default", name: "Default" },
+  { value: "long_context", name: "Long context" },
+];
+// Without HYDRAFUSION_LONG_CONTEXT, Fusion routing drops the session's context tier. The runtime
+// streams staged Fusion phases only for its own CLI unless HYDRAFUSION_STAGED_STREAMING is set,
+// as VS Code does.
+const featureFlags = { HYDRAFUSION_LONG_CONTEXT: true, HYDRAFUSION_STAGED_STREAMING: true };
+const builtinMcpServers = ["github-mcp-server", "githubiq"];
+
+async function modelCatalog(sdk) {
+  const options = new Map([["fusion", fusionEntry]]);
+  for (const { id, name, policy, billing, supportedReasoningEfforts, defaultReasoningEffort } of await sdk.listModels()) {
+    if (policy?.state === "disabled" || ["fusion", "hydrafusion", "hydrafusion-max"].includes(id)) continue;
+    if (!options.has(id)) {
+      options.set(id, {
+        name: name ?? id,
+        longContext: !!billing?.tokenPrices?.longContext,
+        efforts: Array.isArray(supportedReasoningEfforts) ? supportedReasoningEfforts : [],
+        defaultEffort: defaultReasoningEffort,
+      });
+    }
+  }
+  return options;
+}
+
+const supportsLongContext = (state, model = state.model) => state.catalog.get(model)?.longContext === true;
+const contextTierFor = (state, model = state.model) =>
+  supportsLongContext(state, model) ? state.contextTier : undefined;
+const supportedEffortsFor = (state, model = state.model) =>
+  model === "fusion" ? [] : (state.catalog.get(model)?.efforts ?? []);
+const effectiveReasoningEffort = (state, model = state.model, preferred = state.reasoningEffort) => {
+  const efforts = supportedEffortsFor(state, model);
+  if (efforts.length === 0) return undefined;
+  if (preferred && efforts.includes(preferred)) return preferred;
+  const fallback = state.catalog.get(model)?.defaultEffort;
+  return fallback && efforts.includes(fallback) ? fallback : efforts[0];
+};
+
+function config(state) {
+  const efforts = supportedEffortsFor(state);
+  const reasoningEffort = effectiveReasoningEffort(state);
+  return {
+    configOptions: [{
+      category: "model",
+      id: "model",
+      name: "Model",
+      type: "select",
+      currentValue: state.model,
+      options: Array.from(state.catalog, ([value, { name }]) => ({ value, name })),
+    }, ...(state.model === "fusion" ? [{
+      category: "thought_level",
+      id: "effort",
+      name: "Effort",
+      type: "select",
+      currentValue: state.fusionTier,
+      options: tiers.map((value) => ({ value, ...tierLabels[value] })),
+    }] : efforts.length > 0 ? [{
+      category: "thought_level",
+      id: "reasoning_effort",
+      name: "Reasoning Effort",
+      type: "select",
+      currentValue: reasoningEffort,
+      options: efforts.map((value) => ({ value, name: value })),
+    }] : []), ...(supportsLongContext(state) ? [{
+      category: "model_config",
+      id: "context",
+      name: "Context",
+      type: "select",
+      currentValue: state.contextTier,
+      options: contextTiers,
+    }] : [])],
+  };
+}
+
+function promptText(blocks) {
+  const text = blocks.map((block) => {
+    if (block.type === "text") return block.text;
+    if (block.type === "resource_link") return `Resource: ${block.uri}`;
+    if (block.type === "resource" && typeof block.resource.text === "string") {
+      return `Resource: ${block.resource.uri}\n${block.resource.text}`;
+    }
+    throw RequestError.invalidParams({ message: `Unsupported prompt block: ${block.type}` });
+  }).join("\n\n");
+  if (!text.trim()) throw RequestError.invalidParams({ message: "A text prompt is required." });
+  return text;
+}
+
+function mcpServers(servers) {
+  const entries = servers.map((server) => {
+    if (!server.type || server.type === "stdio") {
+      return [server.name, {
+        type: "stdio",
+        command: server.command,
+        args: server.args,
+        env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])),
+        tools: ["*"],
+      }];
+    }
+    return [server.name, {
+      type: server.type,
+      url: server.url,
+      headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])),
+      tools: ["*"],
+    }];
+  });
+  if (new Set(entries.map(([name]) => name)).size !== entries.length) {
+    throw RequestError.invalidParams({ message: "MCP server names must be distinct." });
+  }
+  return Object.fromEntries(entries);
+}
+
+function elicitationHandler(state, client, supported) {
+  return async (request) => {
+    const turn = state.cancel?.signal;
+    if (!turn || turn.aborted) return { action: "cancel" };
+    const mode = request.mode ?? "form";
+    if (mode === "url" ? !supported.url || !request.url : !supported.form) return { action: "decline" };
+    const source = request.elicitationSource;
+    const sourceLabel = source && JSON.stringify(source).replace(/[\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (char) => `\\u{${char.codePointAt(0).toString(16)}}`);
+    const { signal, release } = pendingRequest(state, turn, request.requestId);
+    try {
+      const result = await client.request("elicitation/create", {
+        sessionId: state.session.sessionId,
+        mode,
+        message: sourceLabel ? `MCP server: ${sourceLabel}\n\nServer message:\n${request.message}` : request.message,
+        ...(mode === "url"
+          ? { url: request.url, elicitationId: request.requestId ?? crypto.randomUUID() }
+          : { requestedSchema: request.requestedSchema ?? { type: "object", properties: {} } }),
+        ...(source ? { _meta: { [COPILOT_META_KEY]: { elicitationSource: source } } }
+          : state.askUserToolCallId && { toolCallId: state.askUserToolCallId }),
+      }, { cancellationSignal: signal, stopWaitingOnCancel: true });
+      return { action: result.action, ...(result.content && { content: result.content }) };
+    } catch (error) {
+      if (!signal.aborted) console.error("Could not ask the user through T3:", error.message);
+      return { action: "cancel" };
+    } finally {
+      release();
+    }
+  };
+}
+
+function pendingRequest(state, turn, requestId) {
+  const ask = new AbortController();
+  const stop = () => ask.abort();
+  turn.addEventListener("abort", stop, { once: true });
+  if (requestId) state.pending.set(requestId, ask);
+  return {
+    signal: ask.signal,
+    release: () => {
+      turn.removeEventListener("abort", stop);
+      if (requestId && state.pending.get(requestId) === ask) state.pending.delete(requestId);
+    },
+  };
+}
+
+// Managed policy can require a human answer. A standard prompt kind's own marker is current
+// (Assisted approval can clear it); otherwise the raw request's marker decides.
+const standardPromptKinds = new Set(["commands", "read", "write", "url", "workflow"]);
+const managedApprovalRequired = (permission, invocation) => {
+  const prompt = invocation?.promptRequest;
+  return !!(prompt && standardPromptKinds.has(prompt.kind) ? prompt.managedApprovalRequired : permission.managedApprovalRequired);
+};
+
+function makeSessionOptions(params, state, client, noTools, elicitation) {
+  return {
+    workingDirectory: params.cwd,
+    sessionLifecycleMode: "per-turn",
+    streaming: true,
+    includeSubAgentStreamingEvents: true,
+    ...((elicitation.form || elicitation.url) && {
+      interaction: {
+        ...(elicitation.form && { askUserVariant: "elicitation" }),
+        onElicitationRequest: elicitationHandler(state, client, elicitation),
+      },
+    }),
+    experiments: { flags: featureFlags },
+    ...(noTools && { tools: { availableTools: [] }, enableConfigDiscovery: false }),
+    // Filtering the tool catalog alone does not stop MCP startup or authentication.
+    mcp: noTools
+      ? { servers: {}, disabledServers: [...new Set([...builtinMcpServers, ...params.mcpServers.map(({ name }) => name)])] }
+      : { servers: mcpServers(params.mcpServers) },
+    permissions: {
+      mode: "manual",
+      onRequest: async (permission, invocation) => {
+        const turn = state.cancel?.signal;
+        if (!turn || turn.aborted) return { kind: "reject" };
+        if (managedApprovalRequired(permission, invocation)) {
+          return { kind: "reject", feedback: "This provider cannot verify a managed human approval." };
+        }
+        const title = permission.fullCommandText ?? permission.fileName ??
+          permission.toolName ?? `Copilot ${permission.kind} permission`;
+        const options = [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+        ];
+        const { signal, release } = pendingRequest(state, turn, invocation?.requestId);
+        try {
+          const result = await client.request("session/request_permission", {
+            sessionId: state.session.sessionId,
+            toolCall: {
+              toolCallId: permission.toolCallId ?? crypto.randomUUID(),
+              title,
+              kind: ({ shell: "execute", write: "edit", read: "read" })[permission.kind] ?? "other",
+              status: "pending",
+              rawInput: permission,
+            },
+            options,
+          }, { cancellationSignal: signal, stopWaitingOnCancel: true });
+          return result.outcome.outcome === "selected" && result.outcome.optionId === "allow_once"
+            ? { kind: "approved" }
+            : { kind: "reject" };
+        } catch (error) {
+          if (!signal.aborted) console.error("Could not request T3 permission:", error.message);
+          return { kind: "reject" };
+        } finally {
+          release();
+        }
+      },
+    },
+  };
+}
+
+const notifyText = (client, sessionId, sessionUpdate, text) =>
+  client.notify("session/update", { sessionId, update: { sessionUpdate, content: { type: "text", text } } });
+
+function journalSelection(events) {
+  for (const { type, data, agentId } of events.toReversed()) {
+    if (agentId) continue;
+    const model = type === "session.model_change" ? data.newModel
+      : type === "session.start" ? data.selectedModel : undefined;
+    if (!model) continue;
+    const tier = tierForRoutingId(data.autoTierIdCompat ?? data.autoTier);
+    return model === "auto" && tier ? { model: "fusion", fusionTier: tier } : { model };
+  }
+}
+
+// The Fusion tier the runtime runs, or will run from the next prompt. `fusionTier` is missing
+// until Auto metadata is known (after a cold resume, for example), so the routing ID in `autoTier`
+// is used then. A pending tier, including null for plain Auto, replaces the committed one.
+function runtimeTier(current, { pending = true } = {}) {
+  if (current.modelId !== "auto") return undefined;
+  if (pending && current.pendingAutoTier !== undefined) return tierForRoutingId(current.pendingAutoTier);
+  return tiers.includes(current.fusionTier) ? current.fusionTier : tierForRoutingId(current.autoTier);
+}
+
+function currentSelection(current) {
+  const tier = runtimeTier(current, { pending: false });
+  return tier ? { model: "fusion", fusionTier: tier } : { model: current.modelId };
+}
+
+function normalizeSavedSelection(saved) {
+  if (!saved?.model) return;
+  const tier = legacyTier(saved.model);
+  if (tier) return { ...saved, model: "fusion", fusionTier: saved.fusionTier ?? tier };
+  return saved;
+}
+
+// Whether the runtime's model is the user's selection. A Fusion tier just selected is pending
+// until the next prompt commits it. Plain Auto has no Auto preference at all (seen live: no
+// `autoTier` once committed, `pendingAutoTier: null` while returning to it), so a non-Fusion
+// preference such as `efficiency` is not plain Auto either.
+function runsSelection(state, current) {
+  if (state.model === "fusion") return runtimeTier(current) === state.fusionTier;
+  if (state.model === "auto") {
+    const preference = current.pendingAutoTier !== undefined ? current.pendingAutoTier : current.autoTier;
+    return current.modelId === "auto" && preference == null && !runtimeTier(current);
+  }
+  return current.modelId === state.model;
+}
+
+const describeSelection = (state) => (state.model === "fusion"
+  ? `Copilot Fusion ${tierLabels[state.fusionTier].name}` : state.catalog.get(state.model)?.name ?? state.model);
+
+// `prompted: false` marks a session Copilot has not stored yet, the only kind that may be created
+// again under its ID when Copilot cannot find it.
+const selectionOf = (state) => ({
+  model: state.model, fusionTier: state.fusionTier, contextTier: state.contextTier, reasoningEffort: state.reasoningEffort,
+  prompted: state.prompted,
+});
+
+// Errors from Copilot keep JSON-RPC's internal-error code with the message as `details`, which is
+// how T3 recognizes a lost Copilot session and restarts it.
+const runtimeError = (error) => (error instanceof RequestError ? error
+  : new RequestError(-32603, error.message, { details: error.message }));
+const failure = (message, extra = {}) => new RequestError(-32603, message, { details: message, ...extra });
+
+async function requireManualPermissions(session) {
+  const result = session.permissionModeResult ?? await session.rpc.permissions.getMode();
+  if (result?.mode !== "manual") {
+    throw failure("Copilot did not confirm manual permission mode; the session was not opened.");
+  }
+}
+
+const unavailable = (model) => failure(`The session's model (${model}) is no longer available.`);
+const count = (value) => (typeof value === "number" ? value.toLocaleString("en-US") : "?");
+
+function needsCompaction(state, model, confirmation = {}) {
+  const name = confirmation.targetModelDisplayName ?? state.catalog.get(model)?.name ?? model;
+  return failure([
+    `This conversation (${count(confirmation.currentTokens)} tokens) is longer than ${name}'s context window (${count(confirmation.targetLimit)} tokens), so the model was not changed.`,
+    confirmation.longContextLimit
+      ? `It fits with Long context (${count(confirmation.longContextLimit)} tokens): select Long context first.`
+      : "Start a new thread to use it.",
+  ].join(" "), { reason: "confirmation_required" });
+}
+
+// The SDK's `setModel` drops the switch result, which says whether the switch happened.
+async function setModel(session, state, model = state.model, contextTier = contextTierFor(state, model), fusionTier = state.fusionTier, reasoningEffort = effectiveReasoningEffort(state, model)) {
+  const request = model === "fusion" ? { modelId: "fusion", fusionTier, contextTier, reasoningEffort: null }
+    : model === "auto" ? { modelId: "auto", autoTier: null, reasoningEffort: null }
+    : { modelId: model, ...(contextTier && { contextTier }), reasoningEffort: reasoningEffort ?? null };
+  const result = await session.rpc.model.switchTo(request);
+  if (result?.status === "confirmation_required") throw needsCompaction(state, model, result.confirmation);
+  return result;
+}
+
+export function fusionAgent(sdk, { selections, noTools = false, trace = () => {} }) {
+  const sessions = new Map();
+  const agent = new AgentApp();
+  let extEvents = new Set();
+  let elicitation = { form: false, url: false };
+  const opening = new Map();
+  const find = (id) => {
+    const state = sessions.get(id);
+    if (!state) throw new RequestError(-32002, "Fusion session not found.");
+    return state;
+  };
+  const requireIdle = (state) => {
+    if (state.closing) throw new RequestError(-32001, "Fusion session is closing.");
+    if (state.cancel || state.settingModel) throw new RequestError(-32001, "Fusion session is busy.");
+  };
+  // Background subagent events can still arrive between turns.
+  const listen = (state, client, sessionId) => {
+    state.unsubscribe = state.session.on((event) => {
+      if (event.type === "permission.completed" || event.type === "elicitation.completed") {
+        state.pending.get(event.data?.requestId)?.abort();
+      }
+      const turn = state.turn;
+      if (turn) {
+        if (event.type.startsWith("session.fusion_")) trace(event);
+        if (!event.agentId && event.type === "session.fusion_completed") turn.routing = event.data;
+        if (!event.agentId && event.type === "tool.execution_start" && event.data?.toolName === "ask_user") state.askUserToolCallId = event.data.toolCallId;
+        if (event.type === "tool.execution_complete" && event.data.toolCallId === state.askUserToolCallId) state.askUserToolCallId = undefined;
+      }
+      const stream = turn?.stream ?? (state.idle ??= createTurnStream({
+        client, sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
+      }));
+      stream.handle(event);
+    });
+  };
+  const open = async ({ params, client }, isResume) => {
+    if (!isResume) return create({ params, client });
+    if (sessions.has(params.sessionId) || opening.has(params.sessionId)) {
+      throw new RequestError(-32001, "Copilot session is already loaded.");
+    }
+    const loading = load({ params, client });
+    opening.set(params.sessionId, loading);
+    try {
+      return await loading;
+    } finally {
+      opening.delete(params.sessionId);
+    }
+  };
+  const newState = async (params) => ({
+    model: "fusion",
+    fusionTier: "standard",
+    contextTier: "default",
+    reasoningEffort: undefined,
+    catalog: await modelCatalog(sdk),
+    cwd: params.cwd,
+    streams: createSessionStreams(),
+    pending: new Map(),
+    prompted: false,
+  });
+  const create = async ({ params, client }, sessionId, saved) => {
+    const state = await newState(params);
+    if (saved) {
+      if (!state.catalog.has(saved.model)) throw unavailable(saved.model);
+      Object.assign(state, {
+        model: saved.model,
+        fusionTier: tiers.includes(saved.fusionTier) ? saved.fusionTier : "standard",
+        contextTier: contextTiers.some(({ value }) => value === saved.contextTier) ? saved.contextTier : "default",
+      });
+      state.reasoningEffort = effectiveReasoningEffort(state, state.model, saved.reasoningEffort);
+    }
+    const options = makeSessionOptions(params, state, client, noTools, elicitation);
+    try {
+      state.session = await sdk.createSession({
+        ...options,
+        ...(sessionId && { sessionId }),
+        model: "fusion",
+        github: { capi: { fusionTier: state.model === "fusion" ? state.fusionTier : "standard" } },
+        inference: { contextTier: contextTierFor(state) ?? "default" },
+      });
+    } catch (error) {
+      throw runtimeError(error);
+    }
+    try {
+      await requireManualPermissions(state.session);
+      if (state.model !== "fusion") await setModel(state.session, state);
+    } catch (error) {
+      await state.session.disconnect();
+      throw runtimeError(error);
+    }
+    // Copilot stores a session only after its first prompt, so the selection is what lets a
+    // session that never ran be opened again.
+    await selections.write(state.session.sessionId, selectionOf(state)).catch((error) =>
+      console.error("Could not save the model selection:", error.message));
+    listen(state, client, state.session.sessionId);
+    sessions.set(state.session.sessionId, state);
+    return { ...(sessionId ? {} : { sessionId: state.session.sessionId }), ...config(state) };
+  };
+  const load = async ({ params, client }) => {
+    let saved;
+    try {
+      saved = normalizeSavedSelection(await selections.read(params.sessionId));
+    } catch (error) {
+      console.error("Could not read the saved model selection:", error.message);
+    }
+    const state = await newState(params);
+    const options = makeSessionOptions(params, state, client, noTools, elicitation);
+    try {
+      state.session = await sdk.resumeSession(params.sessionId, options);
+    } catch (error) {
+      if (saved?.prompted === false && /session not found/i.test(error.message)) {
+        return create({ params, client }, params.sessionId, saved);
+      }
+      throw runtimeError(error);
+    }
+    try {
+      await requireManualPermissions(state.session);
+      const current = await state.session.rpc.model.getCurrent();
+      const events = await state.session.getEvents();
+      const active = currentSelection(current);
+      const restored = saved ?? journalSelection(events) ?? active;
+      const contextTierSaved = saved?.contextTier ?? current.contextTier;
+      state.model = restored.model;
+      state.fusionTier = tiers.includes(restored.fusionTier) ? restored.fusionTier : "standard";
+      state.contextTier = contextTiers.some(({ value }) => value === contextTierSaved) ? contextTierSaved : "default";
+      state.reasoningEffort = effectiveReasoningEffort(state, state.model, saved?.reasoningEffort ?? current.reasoningEffort);
+      state.prompted = true;
+      if (!state.catalog.has(state.model)) throw unavailable(state.model);
+      const contextTier = contextTierFor(state);
+      if (active.model !== state.model ||
+        (state.model === "fusion" && active.fusionTier !== state.fusionTier) ||
+        (contextTier ?? "default") !== (current.contextTier ?? "default") ||
+        (state.reasoningEffort ?? undefined) !== (current.reasoningEffort ?? undefined)) {
+        await setModel(state.session, state).catch((error) => {
+          if (error.data?.reason !== "confirmation_required") throw error;
+          state.drifted = true;
+        });
+      }
+      for (const event of events) {
+        if (event.agentId || (event.type !== "user.message" && event.type !== "assistant.message")) continue;
+        const text = event.data.content;
+        if (typeof text === "string" && text) {
+          await notifyText(client, params.sessionId, event.type === "user.message" ? "user_message_chunk"
+            : isReview(event.data.fusion) ? "agent_thought_chunk" : "agent_message_chunk", text);
+        }
+      }
+    } catch (error) {
+      await state.session.disconnect();
+      throw runtimeError(error);
+    }
+    listen(state, client, params.sessionId);
+    sessions.set(params.sessionId, state);
+    return config(state);
+  };
+  const close = (id) => {
+    const state = find(id);
+    state.closing ??= (async () => {
+      if (state.cancel) {
+        state.cancel.abort();
+        await state.session.abort().catch(() => {});
+      }
+      await state.turnDone;
+      await state.optionDone;
+      state.unsubscribe?.();
+      await state.streams.queue;
+      try {
+        await state.session.disconnect();
+      } finally {
+        sessions.delete(id);
+      }
+    })();
+    return state.closing;
+  };
+
+  agent.onRequest("initialize", ({ params }) => {
+    const requested = params.clientCapabilities?._meta?.[COPILOT_META_KEY]?.events;
+    extEvents = new Set(Array.isArray(requested) ? requested.filter((type) => typeof type === "string") : []);
+    const asks = params.clientCapabilities?.elicitation;
+    elicitation = { form: !!asks?.form, url: !!asks?.url };
+    return {
+      protocolVersion: PROTOCOL_VERSION,
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.3" },
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { embeddedContext: true },
+        mcpCapabilities: { http: true, sse: true },
+        sessionCapabilities: { close: {} },
+      },
+    };
+  });
+  agent.onRequest("session/new", (context) => open(context, false));
+  agent.onRequest("session/load", (context) => open(context, true));
+  agent.onRequest("session/close", async ({ params }) => {
+    await opening.get(params.sessionId)?.catch(() => {});
+    await close(params.sessionId).catch((error) => { throw runtimeError(error); });
+    return {};
+  });
+  agent.onRequest("session/set_config_option", async ({ params }) => {
+    const state = find(params.sessionId);
+    const next = {
+      model: state.model,
+      fusionTier: state.fusionTier,
+      contextTier: state.contextTier,
+      reasoningEffort: state.reasoningEffort,
+    };
+    const legacy = params.configId === "model" ? legacyTier(params.value) : undefined;
+    if (params.configId === "model" && (state.catalog.has(params.value) || legacy)) {
+      next.model = legacy ? "fusion" : params.value;
+      if (legacy) next.fusionTier = legacy;
+      next.reasoningEffort = effectiveReasoningEffort(state, next.model, state.reasoningEffort) ?? state.reasoningEffort;
+    } else if (params.configId === "effort" && state.model === "fusion" && tiers.includes(params.value)) {
+      next.fusionTier = params.value;
+    } else if (params.configId === "reasoning_effort" && supportedEffortsFor(state).includes(params.value)) {
+      next.reasoningEffort = params.value;
+    } else if (params.configId === "context" && supportsLongContext(state) &&
+      contextTiers.some(({ value }) => value === params.value)) {
+      next.contextTier = params.value;
+    } else {
+      throw RequestError.invalidParams({
+        message: params.configId === "context" ? "Select a context size this model supports."
+          : params.configId === "effort" ? "Select a Fusion effort level."
+          : params.configId === "reasoning_effort" ? "Select a reasoning effort this model supports."
+          : "Select an available Copilot model.",
+      });
+    }
+    requireIdle(state);
+    if (next.model !== state.model || next.fusionTier !== state.fusionTier ||
+      next.contextTier !== state.contextTier || next.reasoningEffort !== state.reasoningEffort) {
+      state.settingModel = true;
+      let settled;
+      state.optionDone = new Promise((resolve) => { settled = resolve; });
+      try {
+        const nextEffort = effectiveReasoningEffort(state, next.model, next.reasoningEffort);
+        await setModel(state.session, state, next.model, contextTierFor(state, next.model) && next.contextTier, next.fusionTier, nextEffort);
+        Object.assign(state, next);
+        state.drifted = false;
+        await selections.write(params.sessionId, selectionOf(state)).catch((error) =>
+          console.error("Could not save the model selection:", error.message));
+      } catch (error) {
+        throw runtimeError(error);
+      } finally {
+        state.settingModel = false;
+        settled();
+      }
+    }
+    return config(state);
+  });
+  agent.onRequest("session/prompt", async ({ params, client }) => {
+    const state = find(params.sessionId);
+    requireIdle(state);
+    const prompt = promptText(params.prompt);
+    const cancel = new AbortController();
+    state.cancel = cancel;
+    state.askUserToolCallId = undefined;
+    let settle;
+    state.turnDone = new Promise((resolve) => { settle = resolve; });
+    let timedOut = false;
+    let stream;
+    const cancelled = async () => ({ stopReason: "cancelled", usage: (await stream.done()).usage });
+    try {
+      const tier = state.model === "fusion" ? state.fusionTier : undefined;
+      const label = describeSelection(state);
+      await state.idle?.done();
+      state.idle = undefined;
+      stream = createTurnStream({
+        client, sessionId: params.sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
+        routeLabel: tier ? label : state.model === "auto" ? "Auto" : undefined,
+      });
+      state.turn = { stream };
+      // The runtime is brought back to the user's selection if Copilot switched models on its own
+      // (a refusal or rate-limit fallback, say).
+      if (state.drifted || !runsSelection(state, await state.session.rpc.model.getCurrent())) {
+        await setModel(state.session, state);
+        state.drifted = false;
+      }
+      if (cancel.signal.aborted) return await cancelled();
+      // A session may be recreated empty only while its saved selection says it never ran, so the
+      // prompt is not sent until that has been recorded.
+      if (!state.prompted) {
+        try {
+          await selections.write(params.sessionId, { ...selectionOf(state), prompted: true });
+        } catch (error) {
+          throw failure(`Could not record that this session has started, so the prompt was not sent: ${error.message}`);
+        }
+        state.prompted = true;
+      }
+      if (cancel.signal.aborted) return await cancelled();
+      let result;
+      try {
+        result = await state.session.sendAndWait({ prompt }, turnTimeoutMs);
+      } catch (error) {
+        // The SDK's timeout ends the wait, not the work.
+        if (!/^Timeout after/.test(error.message)) throw error;
+        timedOut = true;
+        cancel.abort();
+        await state.session.abort().catch(() => {});
+        throw new Error(`Copilot did not finish within ${turnTimeoutMs / 60000} minutes, so the turn was stopped.`);
+      }
+      const { routing } = state.turn;
+      if (cancel.signal.aborted) return await cancelled();
+      let current;
+      try {
+        current = await state.session.rpc.model.getCurrent();
+      } catch (error) {
+        stream.notice("Could not check which model Copilot used for this turn", [error.message], "failed");
+      }
+      if (cancel.signal.aborted) return await cancelled();
+      if (current && !runsSelection(state, current)) {
+        state.drifted = true;
+        stream.notice(`Copilot switched away from ${label} during this turn`, [
+          `Copilot reported ${current.modelId === "auto" && current.fusionTier ? `Copilot Fusion (${current.fusionTier})` : current.modelId}.`,
+          `${label} is selected again for the next turn.`,
+        ], "failed");
+      }
+      if (tier && tier !== "standard" && (routing?.syntheticModel !== routingIds[tier] || routing.outcome !== "completed")) {
+        stream.notice(`Copilot did not confirm ${label} routing for this turn`, [
+          routing ? `Fusion reported ${routing.syntheticModel} with outcome ${routing.outcome}.` : "No Fusion route was reported.",
+        ], "failed");
+      }
+      if (state.model === "auto" && routing?.outcome === "completed") {
+        stream.notice("Copilot ran Fusion for this turn instead of plain Auto", [], "failed");
+      }
+      // Drain queued updates before checking cancellation and sending any missing final text.
+      await stream.done();
+      if (cancel.signal.aborted) return await cancelled();
+      const { replied, usage } = await stream.done(result?.data ?? null);
+      if (cancel.signal.aborted) return { stopReason: "cancelled", usage };
+      if (!replied) throw new Error("Copilot produced no final reply.");
+      return { stopReason: "end_turn", usage };
+    } catch (error) {
+      await stream?.done();
+      if (cancel.signal.aborted && !timedOut) return { stopReason: "cancelled" };
+      throw runtimeError(error);
+    } finally {
+      cancel.abort();
+      state.turn = undefined;
+      state.cancel = undefined;
+      state.askUserToolCallId = undefined;
+      settle();
+    }
+  });
+  agent.onNotification("session/cancel", async ({ params }) => {
+    const state = sessions.get(params.sessionId);
+    if (!state?.cancel || state.cancel.signal.aborted) return;
+    state.cancel.abort();
+    await state.session.abort().catch((error) => console.error("Could not stop Copilot:", error.message));
+  });
+  return agent;
+}

@@ -1,0 +1,109 @@
+# Copilot Fusion ACP adapter
+
+This adapter lets you use GitHub Copilot, including the effort levels of Copilot Fusion, in
+[T3 Code](https://t3code.org) or another [Agent Client Protocol](https://agentclientprotocol.com)
+(ACP) client. It runs on the Copilot SDK (`@microsoft/copilot-sdk`) and your existing Copilot
+sign-in.
+
+Copilot's built-in ACP mode (`copilot --acp`) has no Fusion effort levels. This adapter offers
+**Standard**, **High**, and **Max** for **Copilot Fusion**. You can also select **Auto** or a
+named model from your Copilot catalog. Models that support them also offer reasoning effort
+and long context.
+
+This is an experimental project. GitHub, Microsoft, and T3 Code do not endorse it and are not
+affiliated with it. It depends on [undocumented Copilot settings](#compatibility).
+
+## Requirements
+
+- Node.js 22.12 or later.
+- The GitHub Copilot CLI, signed in with `copilot login` or with the GitHub CLI's
+  `gh auth login`. Your Copilot plan and policy decide which models and Fusion tiers you can use.
+
+## Set up the adapter in T3 Code
+
+1. Clone this repository. Run `npm ci` from the repository root.
+2. In T3 Code, open **Settings → Providers → Add provider → Show more → Local ACP command**.
+3. Name the provider **Copilot Fusion**. Set the executable to the absolute path of
+   `bin/copilot`, or `bin\copilot.cmd` on Windows. Leave the arguments empty.
+4. Open a thread and select **Copilot Fusion**, **Auto**, or a named Copilot model.
+   The model submenu shows the options that the model supports:
+
+   - **Effort** sets the Fusion tier: **Standard**, **High**, or **Max**.
+   - **Reasoning Effort** sets a named model's reasoning level.
+   - **Context** switches between **Default** and **Long context**.
+
+The adapter saves your model and options, and restores them when you reopen the session.
+
+`bin/copilot` is not the Copilot CLI. It starts this adapter. T3 Code turns on its Copilot
+integration only for an executable named `copilot`. That integration shows subagents in child
+threads, search tools as file searches, and MCP tool names.
+
+Other ACP clients can run `node agent.mjs` directly.
+
+## Configuration
+
+| Variable | Purpose |
+|---|---|
+| `COPILOT_FUSION_CLI` | Path to the Copilot CLI. By default, the adapter looks for `copilot` on `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`, and `~/.local/bin`. On Windows, the adapter runs the script that an npm `copilot.cmd` points to. |
+| `COPILOT_FUSION_NODE` | Path to Node.js. On macOS and Linux, the launcher tries `PATH`, then Homebrew and `/usr/local/bin`. On Windows, it tries the standard Program Files installation. For any other installation, set this to the absolute path of `node.exe`. |
+| `COPILOT_HOME` | Where Copilot keeps sessions and sign-in. The default is `~/.copilot`. If this directory has a `.copilot-home/` from an older install, the adapter uses it unless you set `COPILOT_HOME`. The adapter saves model choices in `.state/model-selections/`, or in `.copilot-home/fusion-acp-models/` when it uses the older location. |
+| `COPILOT_FUSION_NO_TOOLS=1` | Start and resume sessions without tools. The adapter then ignores the MCP servers that the client passes, and turns off MCP discovery and Copilot's bundled MCP servers. |
+| `COPILOT_FUSION_TRACE=1` | Log Fusion routing events to stderr. The log has no prompt content. |
+
+## What a thread shows
+
+- Reply and reasoning text as it streams.
+- Tool calls with live shell output, results, and the locations of edited files. The adapter
+  does not read files to build edit diffs.
+- The todo list as a plan.
+- Subagents in their own threads, including work that finishes after the turn.
+- Questions that Copilot asks you, from its `ask_user` tool and from MCP servers. Each MCP
+  question names its server.
+- The context window. The adapter also reports per-turn token usage, but T3 Code Nightly 0.1.14
+  does not record it for this provider.
+- A Fusion route card with the pattern, the models, the planned phases, the source of the final
+  answer, and token counts.
+- One card for each Fusion phase, with its model, duration, and tokens. A judge phase also shows
+  its verdict and review. Failed phases show why they failed.
+- For plain **Auto**, the model that Auto chose.
+- Model changes, failed model calls, Auto model switches, tier recommendations, errors,
+  warnings, notices, compaction, truncation, tool progress, skill loads, and hook runs.
+- The model's stated intent, as a heading in the reasoning text.
+
+Fusion can stream a draft before it commits to a final answer, and the adapter cannot take back
+text it has sent. When a turn completes, the answer that Fusion committed is always the last
+text in the reply. The adapter shows only the reasoning text that the model provides, so models
+that keep their reasoning private show none.
+
+## Compatibility
+
+- The adapter sets two undocumented Copilot flags. `HYDRAFUSION_LONG_CONTEXT` keeps the
+  long-context tier on Fusion routes that support it. `HYDRAFUSION_STAGED_STREAMING` streams
+  each Fusion phase as it runs. A Copilot CLI update can change or remove either flag.
+- T3 Code gives its Copilot integration only to an executable named `copilot`. A T3 Code update
+  can change that.
+- Copilot can use the GitHub CLI's sign-in. Some clients start the adapter with a minimal
+  `PATH`, so the adapter adds the install locations listed under
+  [Configuration](#configuration). That way it finds both `copilot` and `gh`.
+- The adapter is tested on macOS with Copilot CLI 1.0.117 and T3 Code Nightly 0.1.14. It is not
+  tested on Linux or Windows.
+
+## Limitations
+
+The adapter supports ACP v1. Prompts can contain text and text resources, but not binary
+attachments. The adapter opens a session only after Copilot confirms manual permission mode. It
+rejects a permission request that managed policy says needs a verified human answer, because it
+cannot prove through ACP that a person answered.
+
+If Copilot does not confirm the selected Fusion route, or switches models during a turn, the
+adapter shows a warning. It then restores your selection before it sends the next prompt. If the
+conversation is longer than the context window of the model you switch to, the adapter refuses
+the switch. It does not compact the conversation for you.
+
+If Copilot has not finished a turn after 30 minutes, the adapter stops it. When you switch
+providers in T3 Code, T3 carries the transcript over, but not Copilot's own session state.
+
+## Development
+
+Run `npm test` from the repository root. For implementation details, see the
+[notes for coding agents](AGENTS.md) and the [long-context research](fusion-context-research.md).
