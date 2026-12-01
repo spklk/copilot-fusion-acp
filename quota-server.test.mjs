@@ -141,7 +141,11 @@ test("after a failure the reader waits a minute before asking again, and stops s
   assert.equal(reads, 3);
 });
 
-test("a read that hangs is cut off, reported to the caller, and does not block the next one", async () => {
+test("a read that hangs is cut off, reported to the caller, and does not block the next one", async (t) => {
+  // The cut-off timer is unref'd, and the hanging read holds nothing open; in the adapter and the
+  // service, the ACP connection or the server keeps the process alive.
+  const alive = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(alive));
   let hang = true;
   let timedOut = 0;
   let time = 0;
