@@ -89,6 +89,23 @@ test("the reader caches a reading for a minute, and a missing reset date leaves 
   assert.equal(sdk.calls.getQuota, 2);
 });
 
+test("a failed read serves the last good reading, and fails only without one", async () => {
+  let time = 0;
+  let fail = false;
+  const sdk = fakeSdk();
+  const getQuota = sdk.rpc.account.getQuota;
+  sdk.rpc.account.getQuota = async () => {
+    if (fail) throw new Error("offline");
+    return getQuota();
+  };
+  const read = quotaReader(sdk, { now: () => time });
+  const good = await read();
+  fail = true;
+  time = 60_000;
+  assert.deepEqual(await read(), good);
+  await assert.rejects(quotaReader(sdk)(), /offline/);
+});
+
 test("the port defaults, can be turned off, and an invalid value turns the endpoint off", () => {
   const logged = [];
   assert.equal(quotaPort(undefined), 41487);

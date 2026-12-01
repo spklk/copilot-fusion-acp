@@ -54,14 +54,22 @@ export function quotaReader(sdk, { now = Date.now } = {}) {
   };
   return async () => {
     if (cached && now() - cached.at < CACHE_MS) return cached.windows;
-    pending ??= read().then(
-      (windows) => {
-        cached = { at: now(), windows };
-        return windows;
-      },
-    ).finally(() => {
-      pending = undefined;
-    });
+    // T3 drops an HTTP source's rows when a read fails, so a failed Copilot read serves the last
+    // good one instead.
+    pending ??= read()
+      .then(
+        (windows) => {
+          cached = { at: now(), windows };
+          return windows;
+        },
+        (error) => {
+          if (cached) return cached.windows;
+          throw error;
+        },
+      )
+      .finally(() => {
+        pending = undefined;
+      });
     return pending;
   };
 }

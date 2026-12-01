@@ -15,7 +15,8 @@ Read `README.md` first. Facts below are not obvious from the code.
 - Account quota cannot travel over ACP: T3's ACP driver never sets provider usage limits. The
   adapter serves it from `quota-server.mjs` as a T3 HTTP quota source
   (`usageLimitSources`, kind `http`). T3 shows an account's windows only in threads of the
-  provider instance named by its `providerInstanceId`. `account.getQuota`'s `resetDate` is the
+  provider instance named by its `providerInstanceId`, and drops them when a read fails (it keeps
+  last good readings only for `cliproxy` sources). `account.getQuota`'s `resetDate` is the
   time of the reading (live, SDK 2.0.4); the reset date is `quota_reset_date_utc` of
   `account.getCurrentAuth().authInfo.copilotUser`.
 - Event shapes: `copilot --acp` is the reference for ACP output; capture it with a raw

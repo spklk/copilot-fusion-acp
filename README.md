@@ -51,9 +51,11 @@ it answers on `http://127.0.0.1:41487/quota`, in T3 Code's HTTP quota source for
    `settings.json`, for example `acpRegistry_copilot_fusion`. Leave the token empty.
 
 Threads of that provider then show **Usage limits** with your monthly premium request usage and
-its reset date. Unlimited quotas are not shown. T3 Code reads the source every few minutes. It
-keeps the last reading while no adapter runs, for example before you open a Copilot thread.
-Only one adapter process answers at a time; the others take over when it exits. The endpoint
+its reset date. If the section is missing, turn on **Usage limits** in the thread details menu.
+Unlimited quotas are not shown. T3 Code reads the source every few minutes, but only an adapter
+that is running can answer. Until T3 Code starts one, for example after a restart before you open
+a Copilot thread, the section stays empty. Only one adapter process answers at a time; the
+others take over within a minute when it exits. The endpoint
 listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`.
 
 ## Configuration
