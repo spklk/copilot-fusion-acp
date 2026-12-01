@@ -96,3 +96,7 @@ An interrogate run (Claude Opus 5.5 and GPT-6.2 Sol, on 0.5.3) added these rules
   `pendingAutoTier: null` before it).
 - Every question or permission request is withdrawn when its turn ends or when Copilot sends
   `permission.completed` / `elicitation.completed` for it.
+
+## Local notes
+If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds
+notes for one machine and is not committed.
