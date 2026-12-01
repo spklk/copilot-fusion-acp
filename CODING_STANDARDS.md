@@ -58,7 +58,15 @@ Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
   `user.message`. Copilot defers `session.idle`, and with it `sendAndWait`, while a shell command or
   agent it moved to the background still runs; waiting for it kept the turn open after T3 had
   ended it, so the next prompt was refused as busy. The background work's later events arrive
-  between turns.
+  between turns, or during a later turn.
+- A turn owns only what its own message started. Each send carries a fresh `clientTurnId`, and
+  the `user.message` echoing it marks the turn's message (runtimes that echo none fall back to the
+  first root message after the send). The reply is the last root answer whose
+  `originatingMessageId` is that message, or untagged after it; another run's text is never the
+  reply. Permission requests are rejected before the turn's message starts and for tools that a
+  root message of another run requested.
+- Cancel ends the ACP wait at once, and checks after a turn have a deadline, so neither a silent
+  runtime nor background work can hold a prompt open.
 
 ## Final answers
 - The final reply is checked by delivered text at the end of a turn: it is compared with the last

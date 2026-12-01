@@ -200,6 +200,8 @@ function makeSessionOptions(params, state, client, noTools, elicitation) {
       onRequest: async (permission, invocation) => {
         const turn = state.cancel?.signal;
         if (!turn || turn.aborted) return { kind: "reject" };
+        // Background work from an earlier turn can ask while this one runs; it is not this turn's to approve.
+        if (!state.turn?.messageId || state.foreignTools.has(permission.toolCallId)) return { kind: "reject" };
         if (managedApprovalRequired(permission, invocation)) {
           return { kind: "reject", feedback: "This provider cannot verify a managed human approval." };
         }
@@ -342,6 +344,11 @@ const noticeRetired = (client, sessionId, state, retired) => client.notify("sess
   },
 });
 // Resolves with undefined once `signal` aborts, so a slow runtime call cannot hold Cancel or Close.
+const checkTimeoutMs = 30 * 1000;
+const withDeadline = (promise, ms, message) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(message)), ms);
+  promise.then(resolve, reject).finally(() => clearTimeout(timer));
+});
 const unlessCancelled = (signal, promise) => new Promise((resolve, reject) => {
   const stop = () => resolve(undefined);
   if (signal.aborted) return stop();
@@ -409,9 +416,24 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (!event.agentId && event.type === "session.fusion_completed") turn.routing = event.data;
       if (!event.agentId && event.type === "tool.execution_start" && event.data?.toolName === "ask_user") state.askUserToolCallId = event.data.toolCallId;
       if (event.type === "tool.execution_complete" && event.data.toolCallId === state.askUserToolCallId) state.askUserToolCallId = undefined;
-      if (!event.agentId && event.type === "user.message") turn.asked = true;
-      if (!event.agentId && event.type === "assistant.idle" && turn.asked) turn.agentIdle?.(event.data ?? {});
+      if (!event.agentId && event.type === "user.message" && turn.sent && !turn.messageId) {
+        // Runtimes that do not echo clientTurnId leave it out; then the first message after the send is ours.
+        const echoed = event.data?.clientTurnId;
+        if (echoed === turn.clientTurnId || echoed === undefined) turn.messageId = event.data?.messageId ?? true;
+      }
+      if (!event.agentId && event.type === "assistant.message") {
+        const origin = event.data?.originatingMessageId;
+        if (turn.messageId && (!origin || origin === turn.messageId)) {
+          if (event.data?.content && !isReview(event.data.fusion)) turn.reply = event.data;
+        } else {
+          for (const { toolCallId } of event.data?.toolRequests ?? []) state.foreignTools.add(toolCallId);
+        }
+      }
+      if (!event.agentId && event.type === "assistant.idle" && turn.messageId) turn.agentIdle?.(event.data ?? {});
+    } else if (!event.agentId && event.type === "assistant.message") {
+      for (const { toolCallId } of event.data?.toolRequests ?? []) state.foreignTools.add(toolCallId);
     }
+    if (event.type === "tool.execution_complete") state.foreignTools.delete(event.data?.toolCallId);
     const stream = turn?.stream ?? (state.idle ??= createTurnStream({
       client, sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
     }));
@@ -439,6 +461,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     cwd: params.cwd,
     streams: createSessionStreams(),
     pending: new Map(),
+    foreignTools: new Set(),
     prompted: false,
   });
   const create = async ({ params, client }, sessionId, saved) => {
@@ -703,27 +726,34 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       // Copilot defers session.idle, and with it sendAndWait, while a shell command or agent it moved
       // to the background is still running. The reply is complete once the main agent goes idle, so
       // the turn ends there; the background work's later events arrive between turns.
+      // The SDK's own wait cannot be cancelled; when the agent's idle wins, it ends at session.idle or
+      // its timeout, neither of which affects the session.
       const agentIdle = new Promise((resolve) => { state.turn.agentIdle = resolve; }).then(({ aborted }) => {
         if (aborted) throw new Error("The requested run was aborted before completion.");
-        const message = stream.lastMessage();
-        return message ? { data: message } : undefined;
+        // Text from an earlier run's background work can stream during this turn; it is not this turn's reply.
+        if (!state.turn.reply) throw new Error("Copilot produced no final reply.");
+        return { data: state.turn.reply };
       });
+      const clientTurnId = crypto.randomUUID();
+      Object.assign(state.turn, { clientTurnId, sent: true });
       let result;
       try {
-        result = await Promise.race([state.session.sendAndWait({ prompt }, turnTimeoutMs), agentIdle]);
+        result = await unlessCancelled(cancel.signal,
+          Promise.race([state.session.sendAndWait({ prompt, clientTurnId }, turnTimeoutMs), agentIdle]));
       } catch (error) {
         // The SDK's timeout ends the wait, not the work.
         if (!/^Timeout after/.test(error.message)) throw error;
         timedOut = true;
         cancel.abort();
-        await state.session.abort().catch(() => {});
+        state.session.abort().catch(() => {});
         throw new Error(`Copilot did not finish within ${turnTimeoutMs / 60000} minutes, so the turn was stopped.`);
       }
       const { routing } = state.turn;
       if (cancel.signal.aborted) return await cancelled();
       let current;
       try {
-        current = await unlessCancelled(cancel.signal, state.session.rpc.model.getCurrent());
+        current = await unlessCancelled(cancel.signal, withDeadline(state.session.rpc.model.getCurrent(), checkTimeoutMs,
+          "Copilot did not report its model in time."));
       } catch (error) {
         stream.notice("Could not check which model Copilot used for this turn", [error.message], "failed");
       }

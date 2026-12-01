@@ -30,7 +30,7 @@ function fakeSession({ id = "s1", turn, current } = {}) {
       switchTo: async ({ modelId, ...settings }) => { await session.setModel(modelId, settings); return { modelId }; },
     } },
     getEvents: async () => [],
-    sendAndWait: (options) => turn(session, options.prompt),
+    sendAndWait: (options) => turn(session, options.prompt, options),
     abort: async () => { session.aborts += 1; },
     disconnect: async () => { session.disconnected = true; },
   };
@@ -477,6 +477,7 @@ test("cancelling a turn on a disconnected runtime returns cancelled", async (t) 
 test("asks the user when the prompt request says managed approval no longer needs a human", async (t) => {
   let decision;
   const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
     decision = await s.options.permissions.onRequest(
       { kind: "shell", fullCommandText: "ls", managedApprovalRequired: true },
       { promptRequest: { kind: "commands", managedApprovalRequired: false } });
@@ -574,6 +575,7 @@ test("withdraws a permission request Copilot resolved itself, and any left open 
   const signals = [];
   const decisions = [];
   const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
     decisions.push(s.options.permissions.onRequest({ kind: "read", fileName: "a" }, { requestId: "q1" }));
     decisions.push(s.options.permissions.onRequest({ kind: "read", fileName: "b" }, { requestId: "q2" }));
     for (let i = 0; i < 5 && signals.length < 2; i += 1) await tick();
@@ -782,6 +784,7 @@ test("shows the committed reply when the turn ends in an error", async (t) => {
 test("does not log the client's error text for a failed permission request", async (t) => {
   let decision;
   const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
     decision = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "deploy --token SECRET" }, { requestId: "q" });
     return reply();
   } });
@@ -840,4 +843,76 @@ test("reports a run that Copilot aborted on its own when the main agent goes idl
   const { api } = await harness(t, { sessions: [session] });
   const { sessionId } = await api.request("session/new", workspace);
   await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /aborted before completion/);
+});
+
+test("finishes a queued prompt only on its own message, not on background work that resumed first", async (t) => {
+  const session = fakeSession({ turn: async (s, prompt, { clientTurnId }) => {
+    s.emit({ type: "user.message", data: { messageId: "a2", clientTurnId: "earlier" } });
+    s.emit({ type: "assistant.message", data: { messageId: "x", originatingMessageId: "a2", content: "Earlier follow-up" } });
+    s.emit({ type: "assistant.idle", data: {} });
+    for (let i = 0; i < 5; i += 1) await tick();
+    s.emit({ type: "user.message", data: { messageId: "b", clientTurnId, content: prompt } });
+    s.emit({ type: "assistant.message", data: { messageId: "y", originatingMessageId: "b", content: "This reply" } });
+    s.emit({ type: "assistant.idle", data: {} });
+    await new Promise(() => {});
+  } });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const result = await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.equal(result.stopReason, "end_turn");
+  const chunks = updates.filter(({ sessionUpdate }) => sessionUpdate === "agent_message_chunk");
+  assert.match(chunks.at(-1).content.text, /This reply/);
+});
+
+test("does not take an earlier run's text as the reply of a turn that produced none", async (t) => {
+  const session = fakeSession({ turn: (s, prompt, { clientTurnId }) => {
+    s.emit({ type: "assistant.message", data: { messageId: "x", originatingMessageId: "a", content: "Stale text" } });
+    s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+    s.emit({ type: "assistant.idle", data: {} });
+    return new Promise(() => {});
+  } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /no final reply/);
+});
+
+test("rejects permission for background work of an earlier run without asking the user", async (t) => {
+  const asked = [];
+  const decisions = {};
+  const session = fakeSession({ turn: async (s, prompt, { clientTurnId }) => {
+    decisions.beforeOwnMessage = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "early", toolCallId: "t0" }, {});
+    s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+    s.emit({ type: "assistant.message", data: { messageId: "x", originatingMessageId: "a", content: "", toolRequests: [{ toolCallId: "a1" }] } });
+    s.emit({ type: "assistant.message", data: { messageId: "y", originatingMessageId: "b", content: "", toolRequests: [{ toolCallId: "b1" }] } });
+    decisions.earlier = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "background", toolCallId: "a1" }, {});
+    decisions.own = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "mine", toolCallId: "b1" }, {});
+    return reply();
+  } });
+  const { api } = await harness(t, {
+    sessions: [session],
+    setup: (app) => app.onRequest("session/request_permission", ({ params }) => {
+      asked.push(params.toolCall.title);
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    }),
+  });
+  const { sessionId } = await api.request("session/new", workspace);
+  await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.deepEqual(decisions, { beforeOwnMessage: { kind: "reject" }, earlier: { kind: "reject" }, own: { kind: "approved" } });
+  assert.deepEqual(asked, ["mine"]);
+});
+
+test("returns Cancel even when Copilot never settles the turn", async (t) => {
+  let turns = 0;
+  const session = fakeSession({ turn: (s, prompt, { clientTurnId }) => {
+    if ((turns += 1) > 1) return reply("Next reply");
+    s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+    return new Promise(() => {});
+  } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  for (let i = 0; i < 5; i += 1) await tick();
+  await api.notify("session/cancel", { sessionId });
+  assert.equal((await prompt).stopReason, "cancelled");
+  assert.equal((await api.request("session/prompt", { sessionId, prompt: text("Again") })).stopReason, "end_turn");
 });

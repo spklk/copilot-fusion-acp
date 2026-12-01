@@ -44,7 +44,10 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
 - The Windows launcher (`bin/copilot.cmd`) is untested on Windows; CI runs only the tests there.
 - Work that continues after its turn ends (a background subagent, or the agent resuming when a
   background shell finishes) has its permission requests rejected; whether T3 shows requests or
-  messages outside a running turn is untested.
+  messages outside a running turn is untested. A background subagent's request during a later
+  turn cannot be told apart from that turn's own subagents, so it can still be shown there.
+- When a turn ends on `assistant.idle`, the SDK's own `sendAndWait` stays pending until
+  `session.idle` or its timeout; it cannot be cancelled, and it does not affect the session.
 
 ## Local notes
 If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds
