@@ -31,7 +31,9 @@ Read `README.md` first. Facts below are not obvious from the code.
   `--config Lifecycle.cfg` and `--view lifecycle-view.mjs`; all four invariants must hold.
 - After a live turn, `npm run inspect -- <sessionId>` prints what Copilot recorded for the
   session (settings, model changes, Fusion and Auto routing, context window) and the saved
-  selection.
+  selection. Each Fusion tier leaves its own trace (live, CLI 1.0.117): Standard routes as
+  `balance` and shows only `auto_mode_resolved`; High shows `fusion_resolved` with
+  `policy=standard` and switches to `hydrafusion`; Max shows `policy=max` and `hydrafusion-max`.
 
 ## Reviewing
 Apply every rule in `CODING_STANDARDS.md` to the diff.
@@ -42,8 +44,6 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
 - The Windows launcher (`bin/copilot.cmd`) is untested on Windows; CI runs only the tests there.
 - A background subagent's permission request after its parent turn ends is rejected; whether T3
   shows a request outside a running turn is untested.
-- Copilot's events do not show which Fusion tier ran: `session.fusion_resolved` reports
-  `policy: "standard"` in every session observed so far, all of them selected at High.
 
 ## Local notes
 If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds
