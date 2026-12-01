@@ -122,7 +122,7 @@ the plist stays until you remove it with
   answer, and token counts.
 - One card for each Fusion phase, with its model, duration, and tokens. A judge phase also shows
   its verdict and review. Failed phases show why they failed.
-- For plain **Auto**, the model that Auto chose.
+- For plain **Auto** and Fusion Standard, the model Copilot chose and why.
 - Model changes, failed model calls, Auto model switches, tier recommendations, errors,
   warnings, notices, compaction, truncation, tool progress, skill loads, and hook runs.
 - The model's stated intent, as a heading in the reasoning text.

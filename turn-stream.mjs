@@ -451,9 +451,13 @@ export function createTurnStream({
       route = undefined;
     },
     "session.auto_mode_resolved": async ({ data, agentId }) => {
-      if (agentId || routeLabel !== "Auto" || !data.chosenModel) return;
+      // Fusion Standard routes like Auto and reports its choice only here; High and Max have a route card.
+      if (agentId || !routeLabel || route || !data.chosenModel) return;
       last = undefined;
-      await update({ sessionUpdate: "tool_call", toolCallId: `auto-route:${next()}`, kind: "think", status: "completed", title: `Auto chose ${data.chosenModel}`, rawInput: data });
+      await update({
+        sessionUpdate: "tool_call", toolCallId: `auto-route:${next()}`, kind: "think", status: "completed", title: `${routeLabel} chose ${data.chosenModel}`,
+        ...(data.selectionReason && { content: [text(data.selectionReason)] }), rawInput: data,
+      });
     },
     "session.usage_info": async ({ data, agentId }) => {
       if (agentId) return;

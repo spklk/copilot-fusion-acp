@@ -125,6 +125,14 @@ test("shows the Fusion route and phases, with review phases as thoughts", async 
   assert.deepEqual(usage, { inputTokens: 10, outputTokens: 2, thoughtTokens: 1, cachedReadTokens: 4, cachedWriteTokens: 1, totalTokens: 12 });
 });
 
+test("shows the model Fusion Standard chose, but not beside a Fusion route card", async (t) => {
+  const resolved = { type: "session.auto_mode_resolved", data: { chosenModel: "gpt-5.6-luna", selectionReason: "Low complexity." } };
+  const { sent } = await run(t, [resolved], { routeLabel: "Copilot Fusion Standard" });
+  assert.deepEqual(sent.map((u) => [u.title, u.content[0].content.text]), [["Copilot Fusion Standard chose gpt-5.6-luna", "Low complexity."]]);
+  const routed = await run(t, [{ type: "session.fusion_route_started", data: { attemptId: "a1" } }, resolved], { routeLabel: "Copilot Fusion High" });
+  assert.deepEqual(routed.sent.map((u) => u.title), ["Copilot Fusion High: choosing a route"]);
+});
+
 test("ignores tool events a committed Fusion phase replays", async (t) => {
   const start = { type: "tool.execution_start", data: { toolCallId: "c1", toolName: "bash", arguments: { command: "ls" } } };
   const done = { type: "tool.execution_complete", data: { toolCallId: "c1", success: true, result: { content: "ok" } } };
