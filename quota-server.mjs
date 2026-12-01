@@ -8,7 +8,6 @@ import { createServer } from "node:http";
 // from the `instance` query parameter, since only T3 knows its ID.
 
 export const DEFAULT_QUOTA_PORT = 41487;
-const CACHE_MS = 60_000;
 const RETRY_LISTEN_MS = 5_000;
 const LABELS = { premium_interactions: "Premium requests", chat: "Chat", completions: "Completions" };
 
@@ -58,30 +57,53 @@ export function quotaResponse(account, instance) {
   };
 }
 
-export function quotaReader(sdk, { now = Date.now } = {}) {
+export async function readCopilotAccount(sdk) {
+  await sdk.start();
+  const [quota, auth] = await Promise.all([
+    sdk.rpc.account.getQuota({}),
+    sdk.rpc.account.getCurrentAuth().catch(() => undefined),
+  ]);
+  return quotaAccount(quota?.quotaSnapshots, auth?.authInfo?.copilotUser);
+}
+
+// A reading is cached for a minute. T3 waits 10 seconds for an answer and drops an HTTP source's
+// rows when a read fails, so a read is cut off after 8 seconds, and a failed or cut-off read
+// serves the last good reading while it is under half an hour old. After a failure, Copilot is
+// asked again only after a minute. `onTimeout` lets the caller stop a client that hangs.
+export function quotaReader(read, {
+  now = Date.now, cacheMs = 60_000, retryMs = 60_000, staleMs = 30 * 60_000, timeoutMs = 8_000, onTimeout = () => {},
+} = {}) {
   let cached;
+  let failure;
   let pending;
-  const read = async () => {
-    await sdk.start();
-    const [quota, auth] = await Promise.all([
-      sdk.rpc.account.getQuota({}),
-      sdk.rpc.account.getCurrentAuth().catch(() => undefined),
-    ]);
-    return quotaAccount(quota?.quotaSnapshots, auth?.authInfo?.copilotUser);
+  const fallback = (error) => {
+    if (cached && now() - cached.at < staleMs) return cached.account;
+    throw error;
   };
-  return async () => {
-    if (cached && now() - cached.at < CACHE_MS) return cached.account;
-    // T3 drops an HTTP source's rows when a read fails, so a failed Copilot read serves the last
-    // good one instead.
-    pending ??= read()
+  const attempt = () => {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        onTimeout();
+        reject(new Error(`Copilot did not answer within ${timeoutMs / 1000} seconds.`));
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    return Promise.race([read(), timeout]).finally(() => clearTimeout(timer));
+  };
+  const reader = async () => {
+    if (cached && now() - cached.at < cacheMs) return cached.account;
+    if (failure && now() - failure.at < retryMs) return fallback(failure.error);
+    pending ??= attempt()
       .then(
         (account) => {
           cached = { at: now(), account };
+          failure = undefined;
           return account;
         },
         (error) => {
-          if (cached) return cached.account;
-          throw error;
+          failure = { at: now(), error };
+          return fallback(error);
         },
       )
       .finally(() => {
@@ -89,6 +111,11 @@ export function quotaReader(sdk, { now = Date.now } = {}) {
       });
     return pending;
   };
+  reader.state = () => ({
+    ...(cached ? { readAt: new Date(cached.at).toISOString() } : {}),
+    ...(failure ? { failedAt: new Date(failure.at).toISOString(), error: String(failure.error?.message ?? failure.error) } : {}),
+  });
+  return reader;
 }
 
 // T3 also starts the adapter for short tasks (provider checks, sign-in, session listing and
@@ -112,20 +139,26 @@ export function quotaPort(value, log = () => {}) {
 
 // Each adapter process that serves a client's sessions tries the port. While another holds it,
 // this one retries every few seconds, so the source stays up as long as any such adapter runs.
-export function startQuotaServer(sdk, { port, host = "127.0.0.1", log = () => {}, retryMs = RETRY_LISTEN_MS } = {}) {
-  const readAccount = quotaReader(sdk);
+// `role` names the server in a response header and on `/health`, which answers without reading
+// Copilot. A repeated read error is logged once.
+export function startQuotaServer(readAccount, { port, host = "127.0.0.1", log = () => {}, retryMs = RETRY_LISTEN_MS, role = "adapter" } = {}) {
+  let lastError;
   const server = createServer(async (request, response) => {
     const send = (status, body) => {
-      response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+      response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Copilot-Fusion-Quota": role });
       response.end(JSON.stringify(body));
     };
     const url = new URL(request.url ?? "/", "http://localhost");
     if (!localHost(request.headers.host, server.address()?.port)) return send(403, { error: "Use 127.0.0.1 or localhost." });
+    if (request.method === "GET" && url.pathname === "/health") return send(200, { role, ...readAccount.state?.() });
     if (request.method !== "GET" || url.pathname !== "/quota") return send(404, { error: "Not found." });
     try {
       send(200, quotaResponse(await readAccount(), url.searchParams.get("instance")?.trim() || undefined));
+      lastError = undefined;
     } catch (error) {
-      log(`Could not read Copilot quota: ${error?.message ?? error}`);
+      const message = String(error?.message ?? error);
+      if (message !== lastError) log(`Could not read Copilot quota: ${message}`);
+      lastError = message;
       send(503, { error: "Could not read Copilot quota." });
     }
   });

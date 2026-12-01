@@ -12,7 +12,8 @@
   },
   "scripts": {
     "test": "node --test",
-    "inspect": "node scripts/inspect-session.mjs"
+    "inspect": "node scripts/inspect-session.mjs",
+    "quota-service": "node scripts/quota-service.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.0",

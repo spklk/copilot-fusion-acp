@@ -65,6 +65,35 @@ within seconds when it exits. An adapter that is still running keeps serving the
 with, so after an update, the new code answers once the older adapters have stopped. The endpoint
 listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`.
 
+#### Keep the quota visible on macOS
+
+To show the quota while no Copilot session runs, install the quota service, a launchd agent that
+serves the same endpoint on its own port, `41486`:
+
+```sh
+npm run quota-service -- install
+```
+
+The command checks that the service answers, shows its first reading, and prints the URL to use,
+with the instance IDs of your T3 Code providers that run this clone. In T3 Code, replace the
+HTTP source's URL with it, or remove the adapter source and add a new one. Nothing else changes:
+the adapters keep their own endpoint on `41487`.
+
+- `npm run quota-service -- status` shows whether launchd runs the service and what it reads.
+- `npm run quota-service -- restart` runs the current code. Use it after you update the clone.
+- `npm run quota-service -- uninstall` stops the service and deletes its plist and its log. Then
+  remove the HTTP source in T3 Code, or point it back at `41487`.
+
+The service starts at login and runs as you, with the Copilot CLI and sign-in that the adapter
+uses. It keeps one Copilot CLI process open while T3 Code polls and stops it after 15 minutes
+without a request. It logs to `~/Library/Logs/copilot-fusion-acp.quota.log`, and its plist is
+`~/Library/LaunchAgents/copilot-fusion-acp.quota.plist`. Pass `--port <port>` to install it on
+another port. Uninstall it before you delete or move the clone; after a move, install it again
+from the new location. If you delete the clone first, launchd no longer starts the service, but
+the plist stays until you remove it with
+`launchctl bootout gui/$(id -u)/copilot-fusion-acp.quota` and
+`rm ~/Library/LaunchAgents/copilot-fusion-acp.quota.plist`.
+
 ## Configuration
 
 | Variable | Purpose |

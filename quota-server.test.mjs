@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
 import { test } from "node:test";
-import { quotaAccount, quotaPort, quotaReader, quotaResponse, servesQuota, startQuotaServer } from "./quota-server.mjs";
+import { quotaAccount, quotaPort, quotaReader, quotaResponse, readCopilotAccount, servesQuota, startQuotaServer } from "./quota-server.mjs";
 
 // Shapes from a live `account.getQuota` and `account.getCurrentAuth` (SDK 2.0.4).
 const snapshots = {
@@ -38,13 +38,15 @@ function get(port, path, host = `127.0.0.1:${port}`) {
     request({ host: "127.0.0.1", port, path, headers: { host } }, (response) => {
       let body = "";
       response.on("data", (chunk) => (body += chunk));
-      response.on("end", () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+      response.on("end", () => resolve({ status: response.statusCode, role: response.headers["x-copilot-fusion-quota"], body: JSON.parse(body) }));
     }).on("error", reject).end();
   });
 }
 
+const reader = (sdk, options) => quotaReader(() => readCopilotAccount(sdk), options);
+
 async function serve(t, sdk, options = {}) {
-  const quota = startQuotaServer(sdk, { port: 0, ...options });
+  const quota = startQuotaServer(reader(sdk), { port: 0, ...options });
   t.after(() => quota.close());
   await once(quota.server, "listening");
   return quota;
@@ -88,7 +90,7 @@ test("the account names the provider instance only when one is given", () => {
 test("the reader caches a reading for a minute, and a missing reset date leaves resetsAt out", async () => {
   let time = 0;
   const sdk = fakeSdk({ currentAuth: new Error("no auth") });
-  const read = quotaReader(sdk, { now: () => time });
+  const read = reader(sdk, { now: () => time });
   const [first, second] = await Promise.all([read(), read()]);
   assert.deepEqual(first, second);
   assert.equal("resetsAt" in first.windows[0], false);
@@ -109,12 +111,62 @@ test("a failed read serves the last good reading, and fails only without one", a
     if (fail) throw new Error("offline");
     return getQuota();
   };
-  const read = quotaReader(sdk, { now: () => time });
+  const read = reader(sdk, { now: () => time });
   const good = await read();
   fail = true;
   time = 60_000;
   assert.deepEqual(await read(), good);
-  await assert.rejects(quotaReader(sdk)(), /offline/);
+  await assert.rejects(reader(sdk)(), /offline/);
+});
+
+test("after a failure the reader waits a minute before asking again, and stops serving a stale reading after half an hour", async () => {
+  let time = 0;
+  let reads = 0;
+  let fail = false;
+  const read = quotaReader(async () => {
+    reads++;
+    if (fail) throw new Error("offline");
+    return { label: "Copilot", windows: [] };
+  }, { now: () => time });
+  const good = await read();
+  fail = true;
+  time = 60_000;
+  assert.deepEqual(await read(), good);
+  time = 119_999;
+  assert.deepEqual(await read(), good);
+  assert.equal(reads, 2);
+  assert.match(read.state().error, /offline/);
+  time = 30 * 60_000;
+  await assert.rejects(read(), /offline/);
+  assert.equal(reads, 3);
+});
+
+test("a read that hangs is cut off, reported to the caller, and does not block the next one", async () => {
+  let hang = true;
+  let timedOut = 0;
+  let time = 0;
+  const read = quotaReader(() => (hang ? new Promise(() => {}) : Promise.resolve({ label: "Copilot", windows: [] })), {
+    now: () => time, timeoutMs: 20, onTimeout: () => timedOut++,
+  });
+  await assert.rejects(read(), /did not answer/);
+  assert.equal(timedOut, 1);
+  hang = false;
+  time = 60_000;
+  assert.deepEqual(await read(), { label: "Copilot", windows: [] });
+  assert.equal("error" in read.state(), false);
+});
+
+test("the server names its role, and its health check does not read Copilot", async (t) => {
+  const sdk = fakeSdk();
+  const { server } = await serve(t, sdk, { role: "service" });
+  const { port } = server.address();
+  const health = await get(port, "/health");
+  assert.equal(health.status, 200);
+  assert.equal(health.role, "service");
+  assert.deepEqual(health.body, { role: "service" });
+  assert.equal(sdk.calls.getQuota, 0);
+  assert.equal((await get(port, "/quota")).role, "service");
+  assert.ok((await get(port, "/health")).body.readAt);
 });
 
 test("T3's short-lived helper processes do not serve the quota; threads and other clients do", () => {
@@ -165,7 +217,7 @@ test("a second server waits for the port and takes over when the first closes", 
   t.after(() => clearInterval(alive));
   const first = await serve(t, fakeSdk());
   const { port } = first.server.address();
-  const second = startQuotaServer(fakeSdk(), { port, retryMs: 20 });
+  const second = startQuotaServer(reader(fakeSdk()), { port, retryMs: 20 });
   t.after(() => second.close());
   await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal(second.server.listening, false);

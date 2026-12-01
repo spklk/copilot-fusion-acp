@@ -21,7 +21,12 @@ Read `README.md` first. Facts below are not obvious from the code.
   `account.getCurrentAuth().authInfo.copilotUser`. T3 starts one adapter process per thread
   session (stopped on archive, settle, 30 minutes idle, or quit), plus short-lived helpers that
   initialize as `t3-code-provider-test`, `-provider-probe`, `-session-manager` or
-  `-provider-auth`; those never start the quota server.
+  `-provider-auth`; those never start the quota server. The opt-in macOS quota service
+  (`quota-service.mjs`, managed by `scripts/quota-service.mjs`) serves the same endpoint on its own
+  port (41486) from a launchd agent, so it never competes with the adapters; launchd keeps it
+  alive only while `bin/quota-service` exists. It does not watch its files: after changing its
+  code, run `npm run quota-service -- restart`. Copilot writes a log file for each CLI start, so
+  the service keeps one client and stops it when idle.
 - Event shapes: `copilot --acp` is the reference for ACP output; capture it with a raw
   stdio client before changing a mapping, rather than guessing.
 
