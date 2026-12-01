@@ -1,6 +1,6 @@
 {
   "name": "copilot-fusion-acp",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "description": "Agent Client Protocol (ACP) agent for GitHub Copilot and Copilot Fusion, built on the Copilot SDK, for T3 Code and other ACP clients",
   "private": true,
   "type": "module",

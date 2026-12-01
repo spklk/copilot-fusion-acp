@@ -43,7 +43,8 @@ Finish ==
      \/ (s.phase = "checking" /\ s.preflightCancel)
      \/ (s.phase = "running" /\ s.cancelled)
      \/ (s.phase = "ready" /\ s.cancelled)
-  /\ s' = [s EXCEPT !.phase = "idle", !.cancelled = FALSE, !.preflightCancel = FALSE]
+  /\ s' = [s EXCEPT !.phase = "idle", !.cancelled = FALSE, !.preflightCancel = FALSE,
+                    !.disk = IF s.phase = "ready" /\ ~s.used THEN "unprompted" ELSE @]
 
 RequestClose ==
   /\ s.phase \in {"idle", "checking", "writing", "ready", "running", "draining", "loading"}
@@ -81,5 +82,6 @@ Next ==
 NoSendAfterCancel == ~s.sentAfterCancel
 NoSilentHistoryReplacement == ~s.lostHistoryRecreated
 SentImpliesRecorded == s.used => s.disk = "prompted"
+RecordMatchesHistory == (s.phase \in {"idle", "closed"} /\ s.disk # "none") => ((s.disk = "prompted") = s.used)
 Spec == Init /\ [][Next]_s
 ====

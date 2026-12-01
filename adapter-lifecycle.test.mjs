@@ -178,18 +178,29 @@ test("restores the selected model after Copilot switches away during a turn", as
   assert.deepEqual(session.switches.map(({ model, settings }) => `${model}:${settings.fusionTier ?? ""}`), ["fusion:high", "fusion:high"]);
 });
 
-test("keeps the picker on the model the runtime switched to when saving fails", async (t) => {
+test("refuses a model change it cannot save, leaving the picker, the saved selection and Copilot as they were", async (t) => {
   const session = fakeSession({ turn: async () => reply() });
   const { api, saved } = await harness(t, { sessions: [session] });
   const { sessionId } = await api.request("session/new", workspace);
+  const before = saved.get(sessionId);
   const set = saved.set;
   saved.set = () => { throw new Error("disk full"); };
-  t.mock.method(console, "error", () => {});
-  const result = await api.request("session/set_config_option", { sessionId, configId: "model", value: "gpt-6-luna" });
-  assert.equal(result.configOptions[0].currentValue, "gpt-6-luna");
+  await assert.rejects(api.request("session/set_config_option", { sessionId, configId: "model", value: "gpt-6-luna" }), (error) =>
+    /not changed: disk full/.test(error.message));
   saved.set = set;
-  await api.request("session/prompt", { sessionId, prompt: text("Hi") });
-  assert.deepEqual(session.switches.map(({ model }) => model), ["gpt-6-luna"]);
+  assert.deepEqual(saved.get(sessionId), before);
+  assert.deepEqual(session.switches, []);
+  const unchanged = await api.request("session/set_config_option", { sessionId, configId: "effort", value: "standard" });
+  assert.equal(unchanged.configOptions[0].currentValue, "fusion");
+});
+
+test("saves the previous selection back when Copilot rejects a model change", async (t) => {
+  const session = fakeSession();
+  session.rpc.model.switchTo = async () => { throw new Error("model unavailable"); };
+  const { api, saved } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await assert.rejects(api.request("session/set_config_option", { sessionId, configId: "model", value: "gpt-6-luna" }), /model unavailable/);
+  assert.equal(saved.get(sessionId).model, "fusion");
 });
 
 test("ignores a subagent's Fusion completion when checking the parent's route", async (t) => {
@@ -644,4 +655,115 @@ test("does not send the first prompt when its start cannot be recorded, so a los
   assert.equal((await api.request("session/prompt", { sessionId, prompt: text("Again") })).stopReason, "end_turn");
   assert.deepEqual(sent, ["Again"]);
   assert.equal(saved.get(sessionId).prompted, true);
+});
+
+test("a first prompt cancelled while its start is recorded leaves the session able to reopen", async (t) => {
+  let started;
+  const recording = new Promise((ok) => { started = ok; });
+  let release;
+  const gate = new Promise((ok) => { release = ok; });
+  const saved = new Map();
+  const { api } = await harness(t, {
+    sessions: [fakeSession({ turn: async () => reply() }), fakeSession()], saved,
+    resume: async () => { throw new Error("Session not found: s1"); },
+    write: async (id, value) => {
+      if (value.prompted) { started(); await gate; }
+      saved.set(id, value);
+    },
+  });
+  const { sessionId } = await api.request("session/new", workspace);
+  const result = api.request("session/prompt", { sessionId, prompt: text("Hello") });
+  await recording;
+  await api.notify("session/cancel", { sessionId });
+  for (let i = 0; i < 5; i += 1) await tick();
+  release();
+  assert.equal((await result).stopReason, "cancelled");
+  assert.equal(saved.get(sessionId).prompted, false);
+  await api.request("session/close", { sessionId });
+  await api.request("session/load", { ...workspace, sessionId });
+});
+
+test("shows a reply that Copilot commits while a reopened session replays its history", async (t) => {
+  const session = fakeSession();
+  let snapshotTaken;
+  const taken = new Promise((ok) => { snapshotTaken = ok; });
+  let release;
+  const gate = new Promise((ok) => { release = ok; });
+  session.getEvents = async () => {
+    const snapshot = [{ id: "e1", type: "user.message", data: { content: "Earlier" } }];
+    snapshotTaken();
+    await gate;
+    return snapshot;
+  };
+  const { api, updates } = await harness(t, { sessions: [], resume: async () => session });
+  const loading = api.request("session/load", { ...workspace, sessionId: "s1" });
+  await taken;
+  session.emit({ id: "e2", type: "assistant.message", data: { messageId: "m", content: "Arrived during load" } });
+  release();
+  await loading;
+  for (let i = 0; i < 5 && updates.length < 2; i += 1) await tick();
+  assert.deepEqual(updates.map(({ content }) => content?.text), ["Earlier", "Arrived during load"]);
+});
+
+test("restores context tier and reasoning effort that Copilot dropped for the same model", async (t) => {
+  const session = fakeSession({ turn: async () => reply() });
+  session.rpc.model.switchTo = async ({ modelId, ...settings }) => {
+    session.switches.push({ model: modelId, settings });
+    session.model = { modelId, contextTier: settings.contextTier, reasoningEffort: settings.reasoningEffort };
+    return { modelId };
+  };
+  const wide = { id: "wide", name: "Wide", billing: { tokenPrices: { longContext: {} } }, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" };
+  const { api } = await harness(t, { sessions: [session], models: [wide] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await api.request("session/set_config_option", { sessionId, configId: "model", value: "wide" });
+  await api.request("session/set_config_option", { sessionId, configId: "context", value: "long_context" });
+  await api.request("session/set_config_option", { sessionId, configId: "reasoning_effort", value: "high" });
+  session.model = { modelId: "wide", contextTier: "default", reasoningEffort: "low" };
+  await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.deepEqual(session.switches.at(-1).settings, { contextTier: "long_context", reasoningEffort: "high" });
+});
+
+test("Cancel and Close do not wait for a model check that never answers", async (t) => {
+  let reads = 0;
+  const session = fakeSession({ turn: async () => reply(), current: (s) => {
+    reads += 1;
+    return reads === 2 ? new Promise(() => {}) : s.model;
+  } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  for (let i = 0; i < 20 && reads < 2; i += 1) await tick();
+  await api.notify("session/cancel", { sessionId });
+  assert.equal((await prompt).stopReason, "cancelled");
+  await api.request("session/close", { sessionId });
+  assert.equal(session.disconnected, true);
+});
+
+test("shows the committed reply when the turn ends in an error", async (t) => {
+  const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "assistant.message_delta", data: { messageId: "m", deltaContent: "Comm" } });
+    s.emit({ type: "assistant.message", data: { messageId: "m", content: "Committed answer" } });
+    throw new Error("Runtime disconnected");
+  } });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /Runtime disconnected/);
+  assert.equal(updates.filter(({ sessionUpdate }) => sessionUpdate === "agent_message_chunk").at(-1).content.text, "\n\nCommitted answer");
+});
+
+test("does not log the client's error text for a failed permission request", async (t) => {
+  let decision;
+  const session = fakeSession({ turn: async (s) => {
+    decision = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "deploy --token SECRET" }, { requestId: "q" });
+    return reply();
+  } });
+  const errors = t.mock.method(console, "error", () => {});
+  const { api } = await harness(t, {
+    sessions: [session],
+    setup: (app) => app.onRequest("session/request_permission", () => { throw new Error("Could not render deploy --token SECRET"); }),
+  });
+  const { sessionId } = await api.request("session/new", workspace);
+  await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.deepEqual(decision, { kind: "reject" });
+  assert.ok(errors.mock.calls.length > 0 && errors.mock.calls.every(({ arguments: args }) => !args.join(" ").includes("SECRET")));
 });

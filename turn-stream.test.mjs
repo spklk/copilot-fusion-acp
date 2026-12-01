@@ -447,3 +447,19 @@ test("keeps update order, the plan and an unnamed compaction across a session's 
   assert.equal(new Set(compaction.map((u) => u.toolCallId)).size, 1);
   assert.deepEqual(sent.filter((u) => u.sessionUpdate === "plan").map((u) => u.entries.length), [1, 0]);
 });
+
+test("resends the committed answer when another message interrupted it on screen", async (t) => {
+  const { sent, stream: s } = stream(t);
+  s.handle({ type: "assistant.message_delta", data: { messageId: "final", deltaContent: "First part. " } });
+  s.handle({ type: "assistant.message_delta", data: { messageId: "draft", deltaContent: "Scratch draft." } });
+  s.handle({ type: "assistant.message_delta", data: { messageId: "final", deltaContent: "Second part." } });
+  await s.finish({ messageId: "final", content: "First part. Second part." });
+  assert.equal(texts(sent).at(-1), "\n\nFirst part. Second part.");
+});
+
+test("keeps the committed answer's leading indentation", async (t) => {
+  const { sent, stream: s } = stream(t);
+  s.handle({ type: "assistant.message_delta", data: { messageId: "draft", deltaContent: "fixture code" } });
+  await s.finish({ messageId: "final", content: "    fixture code" });
+  assert.equal(texts(sent).at(-1), "\n\n    fixture code");
+});

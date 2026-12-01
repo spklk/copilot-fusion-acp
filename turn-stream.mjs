@@ -140,6 +140,8 @@ export function createTurnStream({
   const { announcedTools, toolKinds, liveOutput, finishedTools, switches, compactions, next } = shared;
   let last;
   let lastAnswer;
+  let lastAnswerText = "";
+  let lastMessage;
   let route;
   const phases = new Map();
   let phaseEvents = false;
@@ -155,6 +157,8 @@ export function createTurnStream({
     last = { kind, id };
     if (kind === "agent_message_chunk") {
       answers.set(id, (answers.get(id) ?? "") + value);
+      // The answer block on screen: another message's text starts a new one.
+      lastAnswerText = lastAnswer === id ? lastAnswerText + value : value;
       lastAnswer = id;
     }
   };
@@ -464,6 +468,9 @@ export function createTurnStream({
 
   return {
     handle(event) {
+      if (event.type === "assistant.message" && !event.agentId && event.data?.content && !isReview(event.data.fusion)) {
+        lastMessage = event.data;
+      }
       // T3 closes the child thread on `subagent.failed`; the error is sent into it first,
       // routed the way T3 routes subagent text (a raw delta followed by the same chunk).
       if (event.type === "subagent.failed" && event.agentId && extEvents.has("assistant.message_delta")) {
@@ -488,6 +495,8 @@ export function createTurnStream({
     },
     // `final` is the turn's final assistant message. A Fusion turn can stream an earlier draft and
     // commit a different answer, so the final answer is sent unless the client already has it.
+    // The last committed root message seen, for a turn that ends in an error.
+    lastMessage: () => lastMessage,
     async drain() {
       await shared.queue;
       return { replied: answers.size > 0, usage: { ...usage, totalTokens: usage.inputTokens + usage.outputTokens } };
@@ -497,7 +506,7 @@ export function createTurnStream({
       if (!finished) {
         finished = true;
         const content = typeof final?.content === "string" ? final.content : "";
-        const lastAnswerMatchesFinal = lastAnswer !== undefined && answers.get(lastAnswer).trim() === content.trim();
+        const lastAnswerMatchesFinal = lastAnswer !== undefined && lastAnswerText.trimEnd() === content.trimEnd();
         if (content.trim() && !lastAnswerMatchesFinal) await chunk("agent_message_chunk", `final:${final.messageId ?? ""}`, content);
       }
       return this.drain();

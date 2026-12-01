@@ -68,7 +68,22 @@ A sixth review (GPT-6 Astra, on 0.5.1) found 15 more, fixed in 0.5.2. Rules from
   The first prompt is sent only after `prompted: true` is saved and only if no Cancel arrived
   meanwhile; a failed save refuses the prompt (0.5.3). `verification/lifecycle/Lifecycle.tla`
   models this. Check it with the `statechart` skill, passing `--config Lifecycle.cfg` and
-  `--view lifecycle-view.mjs`; all three invariants must hold.
+  `--view lifecycle-view.mjs`; all four invariants must hold. A first prompt cancelled after
+  its record was saved resets it to `prompted: false`, since Copilot never stored the session.
+
+An interrogate run (Claude Opus 5.5 and GPT-6.2 Sol, on 0.5.3) added these rules in 0.5.4:
+- A model change is saved before Copilot switches, and refused if the save fails; if the switch
+  fails, the previous selection is saved back. The picker, the saved selection and Copilot agree.
+- A deferred switch (`deferred: true`) is not applied yet; the next prompt checks again.
+- The model check before and after a turn also compares context tier and reasoning effort, but
+  only where the adapter sets them explicitly, so a restore can put them back.
+- A reopened session listens before it reads history; live events are held during the replay
+  and sent afterwards unless the snapshot already had them (matched by event `id`).
+- Model checks stop waiting when Cancel arrives, so a silent runtime cannot hold Cancel or Close.
+- A turn that ends in an error still shows the last committed root message.
+- The final answer is compared with the last unbroken answer block, ignoring only trailing
+  whitespace.
+- Failed permission and question requests log only the client's error code, never its text.
 - A session's streams share one update queue and all cross-turn state, and generated card IDs
   carry a random prefix per opened session, because T3 keeps cards from before a reconnect.
 - Plain Auto has no Auto preference at all (live: no `autoTier` after a turn,
