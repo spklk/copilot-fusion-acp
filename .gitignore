@@ -5,3 +5,4 @@ node_modules/
 npm-debug.log*
 .state/
 AGENTS.local.md
+verification/**/*-chart/
