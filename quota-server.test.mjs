@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { request } from "node:http";
+import { test } from "node:test";
+import { quotaPort, quotaReader, quotaResponse, quotaWindows, startQuotaServer } from "./quota-server.mjs";
+
+// Shapes from a live `account.getQuota` and `account.getCurrentAuth` (SDK 2.0.4).
+const snapshots = {
+  chat: { isUnlimitedEntitlement: true, entitlementRequests: 0, remainingPercentage: 100, resetDate: "2026-12-01T13:54:30.782Z" },
+  premium_interactions: { isUnlimitedEntitlement: false, entitlementRequests: 113000, usedRequests: 3955, remainingPercentage: 96.5, resetDate: "2026-12-01T13:54:30.782Z" },
+};
+const auth = { authInfo: { copilotUser: { quota_reset_date_utc: "2027-01-01T00:00:00.000Z" } } };
+
+function fakeSdk({ quota = { quotaSnapshots: snapshots }, currentAuth = auth } = {}) {
+  const calls = { start: 0, getQuota: 0 };
+  return {
+    calls,
+    start: async () => void calls.start++,
+    rpc: {
+      account: {
+        getQuota: async () => {
+          calls.getQuota++;
+          if (quota instanceof Error) throw quota;
+          return quota;
+        },
+        getCurrentAuth: async () => {
+          if (currentAuth instanceof Error) throw currentAuth;
+          return currentAuth;
+        },
+      },
+    },
+  };
+}
+
+function get(port, path, host = `127.0.0.1:${port}`) {
+  return new Promise((resolve, reject) => {
+    request({ host: "127.0.0.1", port, path, headers: { host } }, (response) => {
+      let body = "";
+      response.on("data", (chunk) => (body += chunk));
+      response.on("end", () => resolve({ status: response.statusCode, body: JSON.parse(body) }));
+    }).on("error", reject).end();
+  });
+}
+
+async function serve(t, sdk, options = {}) {
+  const quota = startQuotaServer(sdk, { port: 0, ...options });
+  t.after(() => quota.close());
+  await once(quota.server, "listening");
+  return quota;
+}
+
+test("limited quotas become monthly windows that reset on the user's reset date", () => {
+  assert.deepEqual(quotaWindows(snapshots, "2027-01-01T00:00:00.000Z"), [
+    { id: "premium_interactions", kind: "monthly", label: "Premium requests", usedPercent: 3.5, resetsAt: "2027-01-01T00:00:00.000Z" },
+  ]);
+});
+
+test("used percent is rounded and stays within 0 and 100, and a quota without a percentage is skipped", () => {
+  const windows = quotaWindows({
+    over: { isUnlimitedEntitlement: false, entitlementRequests: 10, remainingPercentage: -20 },
+    rounded: { isUnlimitedEntitlement: false, entitlementRequests: 10, remainingPercentage: 96.4 },
+    unknown: { isUnlimitedEntitlement: false, entitlementRequests: 10 },
+  });
+  assert.deepEqual(windows, [
+    { id: "over", kind: "monthly", label: "over", usedPercent: 100 },
+    { id: "rounded", kind: "monthly", label: "rounded", usedPercent: 3.6 },
+  ]);
+});
+
+test("the account names the provider instance only when one is given", () => {
+  const windows = quotaWindows(snapshots);
+  assert.equal(quotaResponse(windows, "copilot_fusion").accounts[0].providerInstanceId, "copilot_fusion");
+  assert.equal("providerInstanceId" in quotaResponse(windows).accounts[0], false);
+  assert.deepEqual(quotaResponse([], "copilot_fusion"), { version: 1, accounts: [] });
+});
+
+test("the reader caches a reading for a minute, and a missing reset date leaves resetsAt out", async () => {
+  let time = 0;
+  const sdk = fakeSdk({ currentAuth: new Error("no auth") });
+  const read = quotaReader(sdk, { now: () => time });
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.deepEqual(first, second);
+  assert.equal("resetsAt" in first[0], false);
+  time = 59_999;
+  await read();
+  assert.equal(sdk.calls.getQuota, 1);
+  time = 60_000;
+  await read();
+  assert.equal(sdk.calls.getQuota, 2);
+});
+
+test("the port defaults, can be turned off, and an invalid value turns the endpoint off", () => {
+  const logged = [];
+  assert.equal(quotaPort(undefined), 41487);
+  assert.equal(quotaPort("5000"), 5000);
+  assert.equal(quotaPort("off"), undefined);
+  assert.equal(quotaPort("0"), undefined);
+  assert.equal(quotaPort("70000", (message) => logged.push(message)), undefined);
+  assert.equal(logged.length, 1);
+});
+
+test("the server answers T3's quota request for the named instance", async (t) => {
+  const { server } = await serve(t, fakeSdk());
+  const { port } = server.address();
+  const { status, body } = await get(port, "/quota?instance=copilot_fusion");
+  assert.equal(status, 200);
+  assert.equal(body.version, 1);
+  assert.equal(body.accounts[0].providerInstanceId, "copilot_fusion");
+  assert.equal(body.accounts[0].windows[0].usedPercent, 3.5);
+  assert.equal((await get(port, "/quota", `localhost:${port}`)).status, 200);
+});
+
+test("the server refuses other host names and paths, and reports a failed read", async (t) => {
+  const logged = [];
+  const { server } = await serve(t, fakeSdk({ quota: new Error("offline") }), { log: (message) => logged.push(message) });
+  const { port } = server.address();
+  assert.equal((await get(port, "/quota", `attacker.example:${port}`)).status, 403);
+  assert.equal((await get(port, "/other")).status, 404);
+  assert.equal((await get(port, "/quota")).status, 503);
+  assert.match(logged[0], /offline/);
+});
+
+test("a second server waits for the port and takes over when the first closes", async (t) => {
+  const first = await serve(t, fakeSdk());
+  const { port } = first.server.address();
+  const second = startQuotaServer(fakeSdk(), { port, retryMs: 20 });
+  t.after(() => second.close());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(second.server.listening, false);
+  await first.close();
+  await once(second.server, "listening");
+  assert.equal((await get(port, "/quota")).status, 200);
+});

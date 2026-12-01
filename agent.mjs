@@ -8,6 +8,7 @@ import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 import { fusionAgent } from "./adapter.mjs";
 import { modelSelections } from "./model-selections.mjs";
+import { quotaPort, startQuotaServer } from "./quota-server.mjs";
 
 // Desktop apps may start providers with a minimal PATH. Common install locations are appended so
 // the Copilot CLI, and the GitHub CLI (`gh`) whose sign-in Copilot can use, are still found.
@@ -72,6 +73,10 @@ const agent = fusionAgent(sdk, {
     }
   },
 });
+// T3 Code reads Copilot's quota from this local endpoint; see the README.
+const log = (message) => console.error(`copilot-fusion-acp: ${message}`);
+const port = quotaPort(process.env.COPILOT_FUSION_QUOTA_PORT, log);
+const quota = port && startQuotaServer(sdk, { port, log });
 const stream = ndJsonStream(Writable.toWeb(process.stdout), Readable.toWeb(process.stdin));
 const connection = agent.connect(stream);
 const stop = () => connection.close();
@@ -80,6 +85,7 @@ process.once("SIGTERM", stop);
 try {
   await connection.closed;
 } finally {
+  await quota?.close();
   await sdk.stop();
   process.off("SIGINT", stop);
   process.off("SIGTERM", stop);

@@ -12,6 +12,12 @@ Read `README.md` first. Facts below are not obvious from the code.
 - To verify what T3 recorded, read `~/.t3/userdata/statev2.sqlite` read-only:
   `orchestration_v2_projection_turn_items` (item types per thread) and
   `orchestration_v2_projection_provider_threads` (`contextUsage`, the context meter).
+- Account quota cannot travel over ACP: T3's ACP driver never sets provider usage limits. The
+  adapter serves it from `quota-server.mjs` as a T3 HTTP quota source
+  (`usageLimitSources`, kind `http`). T3 shows an account's windows only in threads of the
+  provider instance named by its `providerInstanceId`. `account.getQuota`'s `resetDate` is the
+  time of the reading (live, SDK 2.0.4); the reset date is `quota_reset_date_utc` of
+  `account.getCurrentAuth().authInfo.copilotUser`.
 - Event shapes: `copilot --acp` is the reference for ACP output; capture it with a raw
   stdio client before changing a mapping, rather than guessing.
 

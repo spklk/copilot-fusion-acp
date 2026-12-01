@@ -40,6 +40,22 @@ threads, search tools as file searches, and MCP tool names.
 
 Other ACP clients can run `node agent.mjs` directly.
 
+### Show your Copilot quota in T3 Code
+
+ACP has no message for account quota, so the adapter serves it over HTTP instead. While it runs,
+it answers on `http://127.0.0.1:41487/quota`, in T3 Code's HTTP quota source format.
+
+1. Open **Settings → Providers → Add HTTP source**.
+2. Set the endpoint URL to `http://127.0.0.1:41487/quota?instance=<id>`. Replace `<id>` with the
+   provider's instance ID, which is its key under `providerInstances` in T3 Code's
+   `settings.json`, for example `acpRegistry_copilot_fusion`. Leave the token empty.
+
+Threads of that provider then show **Usage limits** with your monthly premium request usage and
+its reset date. Unlimited quotas are not shown. T3 Code reads the source every few minutes. It
+keeps the last reading while no adapter runs, for example before you open a Copilot thread.
+Only one adapter process answers at a time; the others take over when it exits. The endpoint
+listens only on `127.0.0.1` and answers only requests addressed to `127.0.0.1` or `localhost`.
+
 ## Configuration
 
 | Variable | Purpose |
@@ -49,6 +65,7 @@ Other ACP clients can run `node agent.mjs` directly.
 | `COPILOT_HOME` | Where Copilot keeps sessions and sign-in. The default is `~/.copilot`. If this directory has a `.copilot-home/` from an older install, the adapter uses it unless you set `COPILOT_HOME`. The adapter saves model choices in `.state/model-selections/`, or in `.copilot-home/fusion-acp-models/` when it uses the older location. |
 | `COPILOT_FUSION_NO_TOOLS=1` | Start and resume sessions without tools. The adapter then ignores the MCP servers that the client passes, and turns off MCP discovery and Copilot's bundled MCP servers. |
 | `COPILOT_FUSION_TRACE=1` | Log Fusion routing events to stderr. The log has no prompt content. |
+| `COPILOT_FUSION_QUOTA_PORT` | Port of the [quota endpoint](#show-your-copilot-quota-in-t3-code). The default is `41487`. Set `off` to turn the endpoint off. |
 
 ## What a thread shows
 
@@ -61,6 +78,8 @@ Other ACP clients can run `node agent.mjs` directly.
   question names its server.
 - The context window. The adapter also reports per-turn token usage, but T3 Code Nightly 0.1.14
   does not record it for this provider.
+- Your monthly Copilot quota under **Usage limits**, once you
+  [add the quota endpoint](#show-your-copilot-quota-in-t3-code).
 - A Fusion route card with the pattern, the models, the planned phases, the source of the final
   answer, and token counts.
 - One card for each Fusion phase, with its model, duration, and tokens. A judge phase also shows
