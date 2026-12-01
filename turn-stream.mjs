@@ -105,7 +105,7 @@ function completionSummary(data) {
 export const isReview = (fusion) => reviewPhases.has(fusion?.phaseKind) || fusion?.conversationScope === "review";
 
 /**
- * What a session's streams share. ACP tool call IDs must be unique within a session, also across
+ * ACP tool call IDs must be unique within a session, also across
  * reconnects (T3 keys its cards by session and ID), so generated IDs carry a prefix of their own.
  * A tool, compaction or model switch can start in one turn and finish after it (in a background
  * subagent, for example), and one queue keeps every update in the order Copilot sent it.
@@ -125,11 +125,6 @@ export function createSessionStreams(prefix = randomUUID().slice(0, 8)) {
   };
 }
 
-/**
- * Translates Copilot session events into ACP session updates, in order: one stream per prompt
- * turn, and one for events that arrive between turns (background subagents, for example).
- * `done(final)` waits for every update, makes sure the final reply was shown, and returns usage.
- */
 export function createTurnStream({
   client, sessionId, cwd, session, extEvents = new Set(), routeLabel = "Copilot Fusion", shared = createSessionStreams(""),
 }) {
@@ -250,7 +245,6 @@ export function createTurnStream({
       if (finishedTools.has(data.toolCallId)) return;
       finishedTools.add(data.toolCallId);
       liveOutput.delete(data.toolCallId);
-      // These paths belong to the runtime's filesystem, not necessarily the adapter's.
       const locations = data.fileEdits?.map(({ path }) => ({ path: resolvePath(cwd, path) }));
       // `detailedContent` is Copilot's complete output for display; `content` may be shortened for the
       // model. A file read's detailed form is a diff of the whole file, so reads keep `content`.
@@ -494,18 +488,19 @@ export function createTurnStream({
     },
     // `final` is the turn's final assistant message. A Fusion turn can stream an earlier draft and
     // commit a different answer, so the final answer is sent unless the client already has it.
-    async done(final) {
+    async drain() {
       await shared.queue;
-      let replied = answers.size > 0;
-      if (!finished && final !== undefined) {
+      return { replied: answers.size > 0, usage: { ...usage, totalTokens: usage.inputTokens + usage.outputTokens } };
+    },
+    async finish(final) {
+      await shared.queue;
+      if (!finished) {
         finished = true;
         const content = typeof final?.content === "string" ? final.content : "";
-        // Matching any answer but the last could leave a later draft looking like the final reply.
-        const shown = lastAnswer !== undefined && answers.get(lastAnswer).trim() === content.trim();
-        if (content.trim() && !shown) await chunk("agent_message_chunk", `final:${final.messageId ?? ""}`, content);
-        replied = answers.size > 0;
+        const lastAnswerMatchesFinal = lastAnswer !== undefined && answers.get(lastAnswer).trim() === content.trim();
+        if (content.trim() && !lastAnswerMatchesFinal) await chunk("agent_message_chunk", `final:${final.messageId ?? ""}`, content);
       }
-      return { replied, usage: { ...usage, totalTokens: usage.inputTokens + usage.outputTokens } };
+      return this.drain();
     },
   };
 }

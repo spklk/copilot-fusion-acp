@@ -13,7 +13,7 @@ async function run(t, events, { extEvents = [], routeLabel, todos = [] } = {}) {
   const session = { rpc: { plan: { readSqlTodos: async () => ({ rows: todos }) } } };
   const stream = createTurnStream({ client, sessionId: "s1", cwd, session, extEvents: new Set(extEvents), routeLabel });
   for (const event of events) stream.handle(event);
-  return { sent, cwd, ...(await stream.done()) };
+  return { sent, cwd, ...(await stream.drain()) };
 }
 
 test("streams reply and reasoning, separating blocks and skipping already-streamed messages", async (t) => {
@@ -226,7 +226,7 @@ test("shows the committed answer when a repair phase only streamed reasoning", a
   const fusion = (phaseId, phaseKind) => ({ fusionId: "f1", phaseId, phaseKind });
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "Wrong draft", fusion: fusion("p1", "primary") } });
   s.handle({ type: "assistant.reasoning_delta", data: { reasoningId: "r3", deltaContent: "Fixing it", fusion: fusion("p3", "repair") } });
-  const { replied } = await s.done({ messageId: "m3", content: "Correct final answer" });
+  const { replied } = await s.finish({ messageId: "m3", content: "Correct final answer" });
   assert.equal(replied, true);
   assert.deepEqual(texts(sent), ["Wrong draft", "Correct final answer"]);
   assert.deepEqual(sent.filter((u) => u.sessionUpdate === "tool_call").map((u) => u.title), [
@@ -238,7 +238,7 @@ test("does not repeat a final answer the client already received", async (t) => 
   const { sent, stream: s } = stream(t);
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "Hel" } });
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "lo" } });
-  await s.done({ messageId: "m1", content: "Hello" });
+  await s.finish({ messageId: "m1", content: "Hello" });
   assert.deepEqual(texts(sent), ["Hel", "lo"]);
 });
 
@@ -254,7 +254,7 @@ test("resends the final answer when a reply chunk failed to reach the client", a
   });
   const errors = t.mock.method(console, "error", () => {});
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "Hello" } });
-  const { replied } = await s.done({ messageId: "m1", content: "Hello" });
+  const { replied } = await s.finish({ messageId: "m1", content: "Hello" });
   assert.equal(replied, true);
   assert.deepEqual(texts(sent), ["Hello"]);
   assert.equal(errors.mock.callCount(), 1);
@@ -264,7 +264,7 @@ test("reports no reply when nothing reached the client", async (t) => {
   const { stream: s } = stream(t, async () => { throw new Error("pipe closed"); });
   t.mock.method(console, "error", () => {});
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "Hello" } });
-  await assert.rejects(s.done({ messageId: "m1", content: "Hello" }), /pipe closed/);
+  await assert.rejects(s.finish({ messageId: "m1", content: "Hello" }), /pipe closed/);
 });
 
 test("reports a partial edit failure without streaming host-side file contents", async (t) => {
@@ -293,7 +293,7 @@ test("keeps a finished command finished when its events are replayed", async (t)
     { type: "tool.execution_complete", data: { toolCallId: "c", success: true, result: { content: "done" } } },
   ];
   for (const event of [...events, ...events]) s.handle(event);
-  await s.done();
+  await s.drain();
   assert.deepEqual(sent.map((u) => u.status), ["in_progress", "in_progress", "completed"]);
 });
 
@@ -303,7 +303,7 @@ test("shows a tool's full display output, but a file read's own content", async 
   s.handle({ type: "tool.execution_complete", data: { toolCallId: "c", success: true, result: { content: "line 1 …", detailedContent: "line 1\nline 2" } } });
   s.handle({ type: "tool.execution_start", data: { toolCallId: "v", toolName: "view", arguments: { path: "/x" } } });
   s.handle({ type: "tool.execution_complete", data: { toolCallId: "v", success: true, result: { content: "file text", detailedContent: "diff --git …" } } });
-  await s.done();
+  await s.drain();
   const outputs = sent.filter((u) => u.status === "completed").map((u) => u.content[0].content.text);
   assert.deepEqual(outputs, ["line 1\nline 2", "file text"]);
 });
@@ -314,10 +314,10 @@ test("clears the plan when the todo list is emptied", async (t) => {
   const s = createTurnStream({ sessionId: "s1", cwd: tmpdir(), client: { notify: async (_, { update }) => { sent.push(update); } },
     session: { rpc: { plan: { readSqlTodos: async () => ({ rows }) } } } });
   s.handle({ type: "session.todos_changed", data: {} });
-  await s.done();
+  await s.drain();
   rows = [];
   s.handle({ type: "session.todos_changed", data: {} });
-  await s.done();
+  await s.drain();
   assert.deepEqual(sent.map((u) => u.entries.length), [1, 0]);
 });
 
@@ -332,7 +332,7 @@ test("keeps a subagent's Fusion routing and model changes out of the parent's ca
   s.handle({ type: "session.model_change", agentId: "child", data: { previousModel: "a", newModel: "b", cause: "refusal_fallback" } });
   s.handle({ type: "session.model_change", data: { previousModel: "a", newModel: "b" } });
   s.handle({ type: "session.fusion_completed", data: { outcome: "completed", inputTokens: 1, cachedTokens: 0, outputTokens: 1, durationMs: 1 } });
-  await s.done();
+  await s.drain();
   assert.deepEqual(sent.map((u) => [u.toolCallId, u.status, u._meta ? "child" : "parent"]), [
     ["fusion-route:parent", "in_progress", "parent"],
     ["model-change:1", "completed", "child"],
@@ -350,12 +350,12 @@ test("keeps card IDs unique and tool state across the streams of one session", a
   first.handle({ type: "session.warning", data: { message: "One", warningType: "w" } });
   first.handle({ type: "tool.execution_start", agentId: "a1", data: { toolCallId: "e", toolName: "edit", arguments: { path } } });
   first.handle({ type: "auto_mode_switch.requested", data: { requestId: "r1" } });
-  await first.done();
+  await first.drain();
   const later = open();
   later.handle({ type: "session.warning", data: { message: "Two", warningType: "w" } });
   later.handle({ type: "tool.execution_complete", agentId: "a1", data: { toolCallId: "e", success: true, fileEdits: [{ kind: "edit", path }] } });
   later.handle({ type: "auto_mode_switch.completed", data: { requestId: "r1", response: "yes" } });
-  await later.done();
+  await later.drain();
   const warnings = sent.filter((u) => u.title?.startsWith("Warning")).map((u) => u.toolCallId);
   assert.equal(new Set(warnings).size, 2);
   const edit = sent.find((u) => u.toolCallId === "e" && u.sessionUpdate === "tool_call_update");
@@ -392,7 +392,7 @@ test("resends a partly delivered final answer as a block of its own", async (t) 
   t.mock.method(console, "error", () => {});
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "Hel" } });
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "lo" } });
-  await s.done({ messageId: "m1", content: "Hello" });
+  await s.finish({ messageId: "m1", content: "Hello" });
   assert.deepEqual(texts(sent), ["Hel", "\n\nHello"]);
 });
 
@@ -405,7 +405,7 @@ test("shows the committed answer last even when an earlier draft had the same te
   const { sent, stream: s } = stream(t);
   s.handle({ type: "assistant.message_delta", data: { messageId: "m1", deltaContent: "A" } });
   s.handle({ type: "assistant.message_delta", data: { messageId: "m2", deltaContent: "B" } });
-  await s.done({ messageId: "m3", content: "A" });
+  await s.finish({ messageId: "m3", content: "A" });
   assert.deepEqual(texts(sent), ["A", "\n\nB", "\n\nA"]);
 });
 
@@ -437,11 +437,11 @@ test("keeps update order, the plan and an unnamed compaction across a session's 
   turn.handle({ type: "tool.execution_complete", agentId: "a1", data: { toolCallId: "r", success: true, result: { content: "ok" } } });
   turn.handle({ type: "session.compaction_complete", data: { success: true } });
   release();
-  await turn.done();
+  await turn.drain();
   rows = [];
   const later = open();
   later.handle({ type: "session.todos_changed", data: {} });
-  await later.done();
+  await later.drain();
   assert.deepEqual(sent.filter((u) => u.toolCallId === "r").map((u) => u.sessionUpdate), ["tool_call", "tool_call_update"]);
   const compaction = sent.filter((u) => u.toolCallId?.startsWith("acp-compaction:"));
   assert.equal(new Set(compaction.map((u) => u.toolCallId)).size, 1);

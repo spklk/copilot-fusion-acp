@@ -49,8 +49,7 @@ function findCopilotCli() {
 }
 
 // Copilot keeps sessions and sign-ins in COPILOT_HOME, by default ~/.copilot, so the adapter
-// uses Copilot's own default. Installs from before this kept a private `.copilot-home/` here,
-// which stays in use so their threads still open. Model selections live beside the adapter.
+// uses Copilot's own default.
 const legacyHome = fileURLToPath(new URL(".copilot-home/", import.meta.url));
 if (!process.env.COPILOT_HOME && existsSync(legacyHome)) process.env.COPILOT_HOME = legacyHome;
 const selectionsDirectory = process.env.COPILOT_HOME && samePath(resolve(process.env.COPILOT_HOME), resolve(legacyHome))

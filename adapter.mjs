@@ -271,10 +271,9 @@ function normalizeSavedSelection(saved) {
   return saved;
 }
 
-// Whether the runtime's model is the user's selection. A Fusion tier just selected is pending
-// until the next prompt commits it. Plain Auto has no Auto preference at all (seen live: no
-// `autoTier` once committed, `pendingAutoTier: null` while returning to it), so a non-Fusion
-// preference such as `efficiency` is not plain Auto either.
+// A Fusion tier just selected is pending until the next prompt commits it. Plain Auto has no Auto
+// preference at all (seen live: no `autoTier` once committed, `pendingAutoTier: null` while
+// returning to it), so a non-Fusion preference such as `efficiency` is not plain Auto either.
 function runsSelection(state, current) {
   if (state.model === "fusion") return runtimeTier(current) === state.fusionTier;
   if (state.model === "auto") {
@@ -287,8 +286,6 @@ function runsSelection(state, current) {
 const describeSelection = (state) => (state.model === "fusion"
   ? `Copilot Fusion ${tierLabels[state.fusionTier].name}` : state.catalog.get(state.model)?.name ?? state.model);
 
-// `prompted: false` marks a session Copilot has not stored yet, the only kind that may be created
-// again under its ID when Copilot cannot find it.
 const selectionOf = (state) => ({
   model: state.model, fusionTier: state.fusionTier, contextTier: state.contextTier, reasoningEffort: state.reasoningEffort,
   prompted: state.prompted,
@@ -575,6 +572,14 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     }
     return config(state);
   });
+  const recordFirstPromptBeforeSend = async (sessionId, state) => {
+    try {
+      await selections.write(sessionId, { ...selectionOf(state), prompted: true });
+    } catch (error) {
+      throw failure(`Could not record that this session has started, so the prompt was not sent: ${error.message}`);
+    }
+    state.prompted = true;
+  };
   agent.onRequest("session/prompt", async ({ params, client }) => {
     const state = find(params.sessionId);
     requireIdle(state);
@@ -586,34 +591,24 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     state.turnDone = new Promise((resolve) => { settle = resolve; });
     let timedOut = false;
     let stream;
-    const cancelled = async () => ({ stopReason: "cancelled", usage: (await stream.done()).usage });
+    const cancelled = async () => ({ stopReason: "cancelled", usage: (await stream.drain()).usage });
     try {
       const tier = state.model === "fusion" ? state.fusionTier : undefined;
       const label = describeSelection(state);
-      await state.idle?.done();
+      await state.idle?.drain();
       state.idle = undefined;
       stream = createTurnStream({
         client, sessionId: params.sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
         routeLabel: tier ? label : state.model === "auto" ? "Auto" : undefined,
       });
       state.turn = { stream };
-      // The runtime is brought back to the user's selection if Copilot switched models on its own
-      // (a refusal or rate-limit fallback, say).
+      // Copilot can switch models on its own (a refusal or rate-limit fallback, say).
       if (state.drifted || !runsSelection(state, await state.session.rpc.model.getCurrent())) {
         await setModel(state.session, state);
         state.drifted = false;
       }
       if (cancel.signal.aborted) return await cancelled();
-      // A session may be recreated empty only while its saved selection says it never ran, so the
-      // prompt is not sent until that has been recorded.
-      if (!state.prompted) {
-        try {
-          await selections.write(params.sessionId, { ...selectionOf(state), prompted: true });
-        } catch (error) {
-          throw failure(`Could not record that this session has started, so the prompt was not sent: ${error.message}`);
-        }
-        state.prompted = true;
-      }
+      if (!state.prompted) await recordFirstPromptBeforeSend(params.sessionId, state);
       if (cancel.signal.aborted) return await cancelled();
       let result;
       try {
@@ -650,15 +645,14 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (state.model === "auto" && routing?.outcome === "completed") {
         stream.notice("Copilot ran Fusion for this turn instead of plain Auto", [], "failed");
       }
-      // Drain queued updates before checking cancellation and sending any missing final text.
-      await stream.done();
+      await stream.drain();
       if (cancel.signal.aborted) return await cancelled();
-      const { replied, usage } = await stream.done(result?.data ?? null);
+      const { replied, usage } = await stream.finish(result?.data ?? null);
       if (cancel.signal.aborted) return { stopReason: "cancelled", usage };
       if (!replied) throw new Error("Copilot produced no final reply.");
       return { stopReason: "end_turn", usage };
     } catch (error) {
-      await stream?.done();
+      await stream?.drain();
       if (cancel.signal.aborted && !timedOut) return { stopReason: "cancelled" };
       throw runtimeError(error);
     } finally {

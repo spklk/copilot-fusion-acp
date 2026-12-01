@@ -7,7 +7,6 @@ const workspace = { cwd: process.cwd(), mcpServers: [] };
 const text = (value) => [{ type: "text", text: value }];
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-// A scriptable stand-in for a Copilot SDK session. `turn(session, prompt)` plays one prompt.
 function fakeSession({ id = "s1", turn, current } = {}) {
   const session = {
     sessionId: id,
@@ -211,10 +210,9 @@ test("returns cancelled without a reply when Cancel arrives during the final che
   let sessionId;
   const session = fakeSession({
     turn: async () => reply("Late reply"),
-    // The second model check is the one after the turn; Cancel lands while it is pending.
     current: (s) => {
-      if (!s.checking) {
-        s.checking = true;
+      if (!s.checkedBeforeTurn) {
+        s.checkedBeforeTurn = true;
         return s.model;
       }
       api.notify("session/cancel", { sessionId });

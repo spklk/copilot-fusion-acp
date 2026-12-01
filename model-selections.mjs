@@ -8,7 +8,6 @@ export function modelSelections(directory) {
     async read(sessionId) {
       try {
         const text = await readFile(path(sessionId), "utf8");
-        // Selections saved before context tiers were stored hold the bare model ID.
         return text.startsWith("{") ? JSON.parse(text) : { model: text };
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
