@@ -13,31 +13,48 @@ const RETRY_LISTEN_MS = 60_000;
 const LABELS = { premium_interactions: "Premium requests", chat: "Chat", completions: "Completions" };
 
 const validDate = (value) => (typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined);
+const count = (value) => Math.round(value).toLocaleString("en-US");
+const limited = (snapshot) =>
+  snapshot && !snapshot.isUnlimitedEntitlement && snapshot.entitlementRequests > 0 && Number.isFinite(snapshot.remainingPercentage);
 
+function planName(plan) {
+  const name = typeof plan === "string" ? plan.trim() : "";
+  return name ? `Copilot ${name[0].toUpperCase()}${name.slice(1)}` : "Copilot";
+}
+
+// One T3 account per Copilot user. T3 shows a window's label as its row name, and the account
+// label as the heading on the Limits page and in the row's tooltip, so the label carries the
+// plan and the credits used, as VS Code shows them. With token-based billing, premium requests
+// are counted in AI credits.
+//
 // `account.getQuota` reports each snapshot's read time as `resetDate` (live, SDK 2.0.4); the
 // reset date is the Copilot user's `quota_reset_date_utc` from `account.getCurrentAuth`.
 // Unlimited quotas have nothing to show.
-export function quotaWindows(snapshots, resetsAt) {
+export function quotaAccount(snapshots, user = {}) {
+  const resetsAt = validDate(user.quota_reset_date_utc);
   const windows = [];
   for (const [id, snapshot] of Object.entries(snapshots ?? {})) {
-    if (!snapshot || snapshot.isUnlimitedEntitlement || !(snapshot.entitlementRequests > 0)) continue;
-    if (!Number.isFinite(snapshot.remainingPercentage)) continue;
+    if (!limited(snapshot)) continue;
     windows.push({
       id,
       kind: "monthly",
-      label: LABELS[id] ?? id,
+      label: id === "premium_interactions" && snapshot.tokenBasedBilling ? "Credits" : (LABELS[id] ?? id),
       usedPercent: Math.min(100, Math.max(0, Math.round((100 - snapshot.remainingPercentage) * 100) / 100)),
       ...(resetsAt ? { resetsAt } : {}),
     });
   }
-  return windows;
+  const premium = snapshots?.premium_interactions;
+  const used = limited(premium) && Number.isFinite(premium.usedRequests)
+    ? ` · ${count(premium.usedRequests)} / ${count(premium.entitlementRequests)} ${premium.tokenBasedBilling ? "credits" : "premium requests"} used`
+    : "";
+  return { label: `${planName(user.copilot_plan)}${used}`, windows };
 }
 
-export function quotaResponse(windows, instance) {
-  if (windows.length === 0) return { version: 1, accounts: [] };
+export function quotaResponse(account, instance) {
+  if (account.windows.length === 0) return { version: 1, accounts: [] };
   return {
     version: 1,
-    accounts: [{ id: "copilot", label: "Copilot", ...(instance ? { providerInstanceId: instance } : {}), windows }],
+    accounts: [{ id: "copilot", ...account, ...(instance ? { providerInstanceId: instance } : {}) }],
   };
 }
 
@@ -50,20 +67,20 @@ export function quotaReader(sdk, { now = Date.now } = {}) {
       sdk.rpc.account.getQuota({}),
       sdk.rpc.account.getCurrentAuth().catch(() => undefined),
     ]);
-    return quotaWindows(quota?.quotaSnapshots, validDate(auth?.authInfo?.copilotUser?.quota_reset_date_utc));
+    return quotaAccount(quota?.quotaSnapshots, auth?.authInfo?.copilotUser);
   };
   return async () => {
-    if (cached && now() - cached.at < CACHE_MS) return cached.windows;
+    if (cached && now() - cached.at < CACHE_MS) return cached.account;
     // T3 drops an HTTP source's rows when a read fails, so a failed Copilot read serves the last
     // good one instead.
     pending ??= read()
       .then(
-        (windows) => {
-          cached = { at: now(), windows };
-          return windows;
+        (account) => {
+          cached = { at: now(), account };
+          return account;
         },
         (error) => {
-          if (cached) return cached.windows;
+          if (cached) return cached.account;
           throw error;
         },
       )
@@ -90,7 +107,7 @@ export function quotaPort(value, log = () => {}) {
 // Each adapter process tries the port. While another holds it, this one retries, so the source
 // stays up as long as any adapter runs.
 export function startQuotaServer(sdk, { port, host = "127.0.0.1", log = () => {}, retryMs = RETRY_LISTEN_MS } = {}) {
-  const readWindows = quotaReader(sdk);
+  const readAccount = quotaReader(sdk);
   const server = createServer(async (request, response) => {
     const send = (status, body) => {
       response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -100,7 +117,7 @@ export function startQuotaServer(sdk, { port, host = "127.0.0.1", log = () => {}
     if (!localHost(request.headers.host, server.address()?.port)) return send(403, { error: "Use 127.0.0.1 or localhost." });
     if (request.method !== "GET" || url.pathname !== "/quota") return send(404, { error: "Not found." });
     try {
-      send(200, quotaResponse(await readWindows(), url.searchParams.get("instance")?.trim() || undefined));
+      send(200, quotaResponse(await readAccount(), url.searchParams.get("instance")?.trim() || undefined));
     } catch (error) {
       log(`Could not read Copilot quota: ${error?.message ?? error}`);
       send(503, { error: "Could not read Copilot quota." });

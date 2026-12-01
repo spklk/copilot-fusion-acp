@@ -2,14 +2,15 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { request } from "node:http";
 import { test } from "node:test";
-import { quotaPort, quotaReader, quotaResponse, quotaWindows, startQuotaServer } from "./quota-server.mjs";
+import { quotaAccount, quotaPort, quotaReader, quotaResponse, startQuotaServer } from "./quota-server.mjs";
 
 // Shapes from a live `account.getQuota` and `account.getCurrentAuth` (SDK 2.0.4).
 const snapshots = {
   chat: { isUnlimitedEntitlement: true, entitlementRequests: 0, remainingPercentage: 100, resetDate: "2026-12-01T13:54:30.782Z" },
-  premium_interactions: { isUnlimitedEntitlement: false, entitlementRequests: 113000, usedRequests: 3955, remainingPercentage: 96.5, resetDate: "2026-12-01T13:54:30.782Z" },
+  premium_interactions: { isUnlimitedEntitlement: false, entitlementRequests: 113000, usedRequests: 3955, remainingPercentage: 96.5, resetDate: "2026-12-01T13:54:30.782Z", tokenBasedBilling: true },
 };
-const auth = { authInfo: { copilotUser: { quota_reset_date_utc: "2027-01-01T00:00:00.000Z" } } };
+const user = { copilot_plan: "enterprise", quota_reset_date_utc: "2027-01-01T00:00:00.000Z" };
+const auth = { authInfo: { copilotUser: user } };
 
 function fakeSdk({ quota = { quotaSnapshots: snapshots }, currentAuth = auth } = {}) {
   const calls = { start: 0, getQuota: 0 };
@@ -50,13 +51,23 @@ async function serve(t, sdk, options = {}) {
 }
 
 test("limited quotas become monthly windows that reset on the user's reset date", () => {
-  assert.deepEqual(quotaWindows(snapshots, "2027-01-01T00:00:00.000Z"), [
-    { id: "premium_interactions", kind: "monthly", label: "Premium requests", usedPercent: 3.5, resetsAt: "2027-01-01T00:00:00.000Z" },
-  ]);
+  assert.deepEqual(quotaAccount(snapshots, user), {
+    label: "Copilot Enterprise · 3,955 / 113,000 credits used",
+    windows: [{ id: "premium_interactions", kind: "monthly", label: "Credits", usedPercent: 3.5, resetsAt: "2027-01-01T00:00:00.000Z" }],
+  });
+});
+
+test("request-based premium quotas keep their name, and an unknown plan is plain Copilot", () => {
+  const premium = { isUnlimitedEntitlement: false, entitlementRequests: 300, usedRequests: 10.4, remainingPercentage: 96.5 };
+  const account = quotaAccount({ premium_interactions: premium });
+  assert.equal(account.label, "Copilot · 10 / 300 premium requests used");
+  assert.equal(account.windows[0].label, "Premium requests");
+  assert.equal("resetsAt" in account.windows[0], false);
+  assert.equal(quotaAccount({ chat: snapshots.chat }, user).label, "Copilot Enterprise");
 });
 
 test("used percent is rounded and stays within 0 and 100, and a quota without a percentage is skipped", () => {
-  const windows = quotaWindows({
+  const { windows } = quotaAccount({
     over: { isUnlimitedEntitlement: false, entitlementRequests: 10, remainingPercentage: -20 },
     rounded: { isUnlimitedEntitlement: false, entitlementRequests: 10, remainingPercentage: 96.4 },
     unknown: { isUnlimitedEntitlement: false, entitlementRequests: 10 },
@@ -68,10 +79,10 @@ test("used percent is rounded and stays within 0 and 100, and a quota without a 
 });
 
 test("the account names the provider instance only when one is given", () => {
-  const windows = quotaWindows(snapshots);
-  assert.equal(quotaResponse(windows, "copilot_fusion").accounts[0].providerInstanceId, "copilot_fusion");
-  assert.equal("providerInstanceId" in quotaResponse(windows).accounts[0], false);
-  assert.deepEqual(quotaResponse([], "copilot_fusion"), { version: 1, accounts: [] });
+  const account = quotaAccount(snapshots, user);
+  assert.equal(quotaResponse(account, "copilot_fusion").accounts[0].providerInstanceId, "copilot_fusion");
+  assert.equal("providerInstanceId" in quotaResponse(account).accounts[0], false);
+  assert.deepEqual(quotaResponse({ label: "Copilot", windows: [] }, "copilot_fusion"), { version: 1, accounts: [] });
 });
 
 test("the reader caches a reading for a minute, and a missing reset date leaves resetsAt out", async () => {
@@ -80,7 +91,7 @@ test("the reader caches a reading for a minute, and a missing reset date leaves 
   const read = quotaReader(sdk, { now: () => time });
   const [first, second] = await Promise.all([read(), read()]);
   assert.deepEqual(first, second);
-  assert.equal("resetsAt" in first[0], false);
+  assert.equal("resetsAt" in first.windows[0], false);
   time = 59_999;
   await read();
   assert.equal(sdk.calls.getQuota, 1);
@@ -123,6 +134,7 @@ test("the server answers T3's quota request for the named instance", async (t) =
   assert.equal(status, 200);
   assert.equal(body.version, 1);
   assert.equal(body.accounts[0].providerInstanceId, "copilot_fusion");
+  assert.equal(body.accounts[0].label, "Copilot Enterprise · 3,955 / 113,000 credits used");
   assert.equal(body.accounts[0].windows[0].usedPercent, 3.5);
   assert.equal((await get(port, "/quota", `localhost:${port}`)).status, 200);
 });
