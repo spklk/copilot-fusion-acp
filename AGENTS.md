@@ -41,6 +41,10 @@ Read `README.md` first. Facts below are not obvious from the code.
 ## Checks
 - `npm test` runs the unit and lifecycle tests. CI (`.github/workflows/test.yml`) runs them on
   macOS, Linux and Windows, and checks the lifecycle model with TLC.
+- The quota server, its retry timer and the reader's cut-off timer are unref'd. A test that waits
+  on any of them must keep the event loop alive itself (a ref'd interval cleared in `t.after`):
+  otherwise Node cancels it and the rest of the file on Linux and Windows, while macOS often
+  passes by timing.
 - A change to session opening, the first prompt or Cancel keeps
   `verification/lifecycle/Lifecycle.tla` true. Check it with the `statechart` skill, passing
   `--config Lifecycle.cfg` and `--view lifecycle-view.mjs`; all four invariants must hold.
