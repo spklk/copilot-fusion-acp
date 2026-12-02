@@ -9,6 +9,8 @@ const tierLabels = {
 };
 const routingIds = { standard: "balance", high: "hydrafusion", max: "hydrafusion-max" };
 const turnTimeoutMs = 30 * 60 * 1000;
+// The turn clock below enforces the limit; the SDK's own wait must never end a turn that waits on the user.
+const sdkWaitMs = 2 ** 52;
 const legacyTier = (id) => tiers.find((tier) => `fusion-${tier}` === id);
 const tierForRoutingId = (id) => tiers.find((tier) => routingIds[tier] === id);
 const fusionEntry = { name: "Copilot Fusion", longContext: true, efforts: [] };
@@ -155,14 +157,48 @@ function elicitationHandler(state, client, supported) {
   };
 }
 
+// Counts a turn's working time: it stands still while a question or approval waits on the user.
+function turnClock(ms, onExpire) {
+  let remaining = ms;
+  let started;
+  let timer;
+  let waits = 0;
+  let stopped = false;
+  const run = () => {
+    started = Date.now();
+    timer = setTimeout(onExpire, remaining);
+  };
+  run();
+  return {
+    hold() {
+      if (stopped || waits++) return;
+      clearTimeout(timer);
+      remaining = Math.max(0, remaining - (Date.now() - started));
+    },
+    release() {
+      if (stopped || --waits) return;
+      run();
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+    },
+  };
+}
+
 function pendingRequest(state, turn, requestId) {
   const ask = new AbortController();
   const stop = () => ask.abort();
   turn.addEventListener("abort", stop, { once: true });
   if (requestId) state.pending.set(requestId, ask);
+  const clock = state.turn?.clock;
+  clock?.hold();
+  let released = false;
   return {
     signal: ask.signal,
     release: () => {
+      if (!released) clock?.release();
+      released = true;
       turn.removeEventListener("abort", stop);
       if (requestId && state.pending.get(requestId) === ask) state.pending.delete(requestId);
     },
@@ -575,6 +611,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     const state = find(id);
     state.closing ??= (async () => {
       if (state.cancel) {
+        state.stopping?.abort();
         state.cancel.abort();
         await state.session.abort().catch(() => {});
       }
@@ -705,6 +742,11 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         routeLabel: tier ? label : state.model === "auto" ? "Auto" : undefined,
       });
       state.turn = { stream };
+      let expire;
+      state.turn.expired = new Promise((_, reject) => { expire = reject; });
+      state.turn.expired.catch(() => {});
+      // Started before any form can open, so every question this turn shows pauses it.
+      state.turn.clock = turnClock(turnTimeoutMs, () => expire(new Error(`Timeout after ${turnTimeoutMs}ms`)));
       // Copilot can switch models on its own (a refusal or rate-limit fallback, say).
       const before = await unlessCancelled(cancel.signal, state.session.rpc.model.getCurrent());
       if (cancel.signal.aborted) return await cancelled();
@@ -728,8 +770,9 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       // to the background is still running. The reply is complete once the main agent goes idle, so
       // the turn ends there; the background work's later events arrive between turns.
       // The SDK's own wait cannot be cancelled; when the agent's idle wins, it ends at session.idle or
-      // its timeout, neither of which affects the session.
-      const agentIdle = new Promise((resolve) => { state.turn.agentIdle = resolve; }).then(({ aborted }) => {
+      // when the session disconnects, neither of which affects the session.
+      const idled = new Promise((resolve) => { state.turn.agentIdle = resolve; });
+      const agentIdle = idled.then(({ aborted }) => {
         if (aborted) throw new Error("The requested run was aborted before completion.");
         // Text from an earlier run's background work can stream during this turn; it is not this turn's reply.
         if (!state.turn.reply) throw new Error("Copilot produced no final reply.");
@@ -740,14 +783,26 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       let result;
       try {
         result = await unlessCancelled(cancel.signal,
-          Promise.race([state.session.sendAndWait({ prompt, clientTurnId }, turnTimeoutMs), agentIdle]));
+          Promise.race([state.session.sendAndWait({ prompt, clientTurnId }, sdkWaitMs), agentIdle, state.turn.expired]));
       } catch (error) {
-        // The SDK's timeout ends the wait, not the work.
+        // A timeout ends the wait, not the work.
         if (!/^Timeout after/.test(error.message)) throw error;
         timedOut = true;
         cancel.abort();
-        state.session.abort().catch(() => {});
-        throw new Error(`Copilot did not finish within ${turnTimeoutMs / 60000} minutes, so the turn was stopped.`);
+        // Copilot reports the stop (a cancellation notice, interrupted tools, then idle) after the abort.
+        // Waiting for it keeps those events in this turn; between turns, T3 would open a run for them
+        // that never ends. Cancel or Close ends the wait early.
+        const stopping = new AbortController();
+        state.stopping = stopping;
+        const stopped = Promise.all([
+          state.session.abort().then(() => true, () => false),
+          state.turn.messageId && idled.then(() => true),
+        ]).then(([aborted, idle]) => aborted || !!idle);
+        const confirmed = await unlessCancelled(stopping.signal,
+          withDeadline(stopped, checkTimeoutMs, "").catch(() => false));
+        if (stopping.signal.aborted) timedOut = false;
+        throw new Error(`Copilot did not finish within ${turnTimeoutMs / 60000} minutes of work, so the turn was stopped`
+          + `${confirmed === false ? ", but Copilot did not confirm the stop" : ""}.`);
       }
       const { routing } = state.turn;
       if (cancel.signal.aborted) return await cancelled();
@@ -789,15 +844,19 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       throw runtimeError(error);
     } finally {
       cancel.abort();
+      state.turn?.clock.stop();
       state.turn = undefined;
       state.cancel = undefined;
+      state.stopping = undefined;
       state.askUserToolCallId = undefined;
       settle();
     }
   });
   agent.onNotification("session/cancel", async ({ params }) => {
     const state = sessions.get(params.sessionId);
-    if (!state?.cancel || state.cancel.signal.aborted) return;
+    if (!state?.cancel) return;
+    // A timed-out turn is already stopping; Cancel only ends its wait for Copilot to confirm.
+    if (state.cancel.signal.aborted) return state.stopping?.abort();
     state.cancel.abort();
     await state.session.abort().catch((error) => console.error("Could not stop Copilot:", error.message));
   });

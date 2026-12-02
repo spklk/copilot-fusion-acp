@@ -157,7 +157,8 @@ adapter shows a warning. It then restores your selection before it sends the nex
 conversation is longer than the context window of the model you switch to, the adapter refuses
 the switch. It does not compact the conversation for you.
 
-If Copilot has not finished a turn after 30 minutes, the adapter stops it. When you switch
+If Copilot has not finished a turn after 30 minutes of work, the adapter stops it. Time spent
+waiting for your answer to a question or approval does not count. When you switch
 providers in T3 Code, T3 carries the transcript over, but not Copilot's own session state.
 
 ## Development

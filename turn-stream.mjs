@@ -266,6 +266,19 @@ export function createTurnStream({
         rawOutput: data.success ? data.result ?? {} : { content: output, ...data.error }, ...meta(agentId),
       });
     },
+    // Copilot leaves a tool it interrupts (a stopped turn, say) without a completion event.
+    "agent.interrupted": async ({ data, agentId }) => {
+      for (const toolCallId of data?.toolCallIds ?? []) {
+        if (finishedTools.has(toolCallId) || !announcedTools.has(toolCallId)) continue;
+        finishedTools.add(toolCallId);
+        liveOutput.delete(toolCallId);
+        toolKinds.delete(toolCallId);
+        await update({
+          sessionUpdate: "tool_call_update", toolCallId, status: "failed",
+          content: [text("Stopped before it finished.")], ...meta(agentId),
+        });
+      }
+    },
     "tool.execution_progress": async ({ data, agentId }) => {
       if (finishedTools.has(data.toolCallId) || liveOutput.has(data.toolCallId) || !data.progressMessage) return;
       await update({ sessionUpdate: "tool_call_update", toolCallId: data.toolCallId, status: "in_progress", content: [text(data.progressMessage)], ...meta(agentId) });

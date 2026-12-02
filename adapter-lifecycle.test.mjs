@@ -363,6 +363,68 @@ test("withdraws an open permission request when a turn times out", async (t) => 
   assert.deepEqual(await decision, { kind: "reject" });
 });
 
+test("pauses the turn limit while a question waits, and keeps the stop's events in the timed-out turn", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const minutes = (n) => t.mock.timers.tick(n * 60_000);
+  let answer;
+  let asked;
+  const opened = new Promise((resolve) => { asked = resolve; });
+  const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
+    s.emit({ type: "tool.execution_start", data: { toolCallId: "ask1", toolName: "ask_user", arguments: { message: "Go?" } } });
+    minutes(20);
+    await s.options.interaction.onElicitationRequest({ mode: "form", message: "Go?" });
+    return new Promise(() => {});
+  } });
+  let stopped;
+  session.abort = async () => {
+    session.aborts += 1;
+    await tick();
+    session.emit({ type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" } });
+    session.emit({ type: "agent.interrupted", data: { toolCallIds: ["ask1"] } });
+    stopped = () => session.emit({ type: "assistant.idle", data: { aborted: true } });
+  };
+  const { api, updates } = await harness(t, {
+    sessions: [session],
+    capabilities: { elicitation: { form: {} } },
+    setup: (app) => app.onRequest("elicitation/create", () => new Promise((resolve) => { answer = resolve; asked(); })),
+  });
+  const { sessionId } = await api.request("session/new", workspace);
+  let settled = false;
+  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  prompt.catch(() => {}).finally(() => { settled = true; });
+  await opened;
+  minutes(60);
+  answer({ action: "accept", content: {} });
+  for (let i = 0; i < 5; i += 1) await tick();
+  minutes(9);
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.equal(settled, false);
+  minutes(1);
+  for (let i = 0; i < 5; i += 1) await tick();
+  // Copilot confirms the stop with its idle event, after the abort call has returned.
+  assert.equal(session.aborts, 1);
+  assert.equal(settled, false);
+  stopped();
+  await assert.rejects(prompt, /did not finish within 30 minutes of work, so the turn was stopped\.$/);
+  assert.ok(updates.some(({ title }) => title === "Operation cancelled by user"));
+  assert.ok(updates.some(({ toolCallId, status }) => toolCallId === "ask1" && status === "failed"));
+});
+
+test("Cancel ends a timed-out turn's wait for Copilot to confirm the stop", async (t) => {
+  const session = fakeSession({ turn: async (s) => {
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
+    throw new Error("Timeout after 1800000ms waiting for session.idle");
+  } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  while (!session.aborts) await tick();
+  await api.notify("session/cancel", { sessionId });
+  assert.equal((await prompt).stopReason, "cancelled");
+  assert.equal(session.aborts, 1);
+});
+
 test("identifies the MCP server separately from its form or URL and links only Copilot's own question", async (t) => {
   const asked = [];
   const url = "https://example.test/form";
