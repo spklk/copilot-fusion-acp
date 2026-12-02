@@ -40,7 +40,9 @@ Read `README.md` first. Facts below are not obvious from the code.
 
 ## Checks
 - `npm test` runs the unit and lifecycle tests. CI (`.github/workflows/test.yml`) runs them on
-  macOS, Linux and Windows, and checks the lifecycle model with TLC.
+  macOS, Linux and Windows, and checks the lifecycle model with TLC. `.github/workflows/retry.yml`
+  reruns a CI run up to twice when a job was cancelled, timed out or never got a runner; a plain
+  test failure stays failed. Local `gh` logins have read access only, so they cannot rerun CI.
 - The quota server, its retry timer and the reader's cut-off timer are unref'd. A test that waits
   on any of them must keep the event loop alive itself (a ref'd interval cleared in `t.after`):
   otherwise Node cancels it and the rest of the file on Linux and Windows, while macOS often

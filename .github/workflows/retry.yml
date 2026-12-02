@@ -1,0 +1,30 @@
+name: retry
+
+# Reruns a `test` run whose job GitHub cancelled, timed out or never started (no runner picked it
+# up), at most twice. A test that fails on its own is left failed.
+on:
+  workflow_run:
+    workflows: [test]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  retry:
+    if: >-
+      contains(fromJSON('["failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)
+      && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          stuck=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs" --jq \
+            '[.jobs[] | select(.conclusion == "cancelled" or .conclusion == "timed_out" or (.steps | length) == 0)] | length')
+          if [ "$stuck" -gt 0 ]; then
+            gh run rerun "$RUN" --failed --repo "$GITHUB_REPOSITORY"
+          else
+            echo "No cancelled or unstarted job; leaving the run failed."
+          fi
