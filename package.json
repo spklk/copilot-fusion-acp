@@ -1,6 +1,6 @@
 {
   "name": "copilot-fusion-acp",
-  "version": "0.5.6",
+  "version": "0.6.0",
   "description": "Agent Client Protocol (ACP) agent for GitHub Copilot and Copilot Fusion, built on the Copilot SDK, for T3 Code and other ACP clients",
   "private": true,
   "type": "module",
@@ -13,7 +13,9 @@
   "scripts": {
     "test": "node --test",
     "inspect": "node scripts/inspect-session.mjs",
-    "quota-service": "node scripts/quota-service.mjs"
+    "quota-service": "node scripts/quota-service.mjs",
+    "check-config": "node scripts/check-config.mjs",
+    "migrate-home": "node scripts/migrate-home.mjs"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.12.0",

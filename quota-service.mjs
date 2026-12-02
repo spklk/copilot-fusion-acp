@@ -2,7 +2,7 @@
 import { realpathSync, statSync, truncateSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
-import { copilotClient, extendPath, useLegacyHome } from "./copilot-setup.mjs";
+import { copilotClient, extendPath } from "./copilot-setup.mjs";
 import { quotaReader, readCopilotAccount, startQuotaServer } from "./quota-server.mjs";
 
 // The quota service: the quota endpoint as a process of its own, run by launchd (see
@@ -70,7 +70,6 @@ async function main() {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Invalid port ${values.port}.`);
   trimLog(values.log);
   extendPath();
-  useLegacyHome();
   const log = (message) => console.error(`${new Date().toISOString()} ${message}`);
   const client = serviceClient({ create: copilotClient, log });
   const quota = startQuotaServer(quotaReader(client.read, { onTimeout: client.abandon }), { port, log, role: "service" });

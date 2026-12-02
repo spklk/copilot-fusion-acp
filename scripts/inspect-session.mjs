@@ -4,9 +4,8 @@
 // Usage: npm run inspect -- <sessionId>
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { copilotHome, selectionsDirectory } from "../copilot-setup.mjs";
 
 const id = process.argv[2];
 if (!id) {
@@ -15,12 +14,8 @@ if (!id) {
 }
 
 // Same locations as agent.mjs.
-const root = fileURLToPath(new URL("..", import.meta.url));
-const legacy = join(root, ".copilot-home");
-const home = process.env.COPILOT_HOME ?? (existsSync(legacy) ? legacy : join(homedir(), ".copilot"));
-const selections = resolve(home) === resolve(legacy)
-  ? join(legacy, "fusion-acp-models")
-  : join(root, ".state", "model-selections");
+const home = copilotHome();
+const selections = selectionsDirectory;
 
 const fields = (data, keys) => keys
   .filter((key) => data[key] !== undefined && data[key] !== null)

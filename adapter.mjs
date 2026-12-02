@@ -213,6 +213,13 @@ const managedApprovalRequired = (permission, invocation) => {
   return !!(prompt && standardPromptKinds.has(prompt.kind) ? prompt.managedApprovalRequired : permission.managedApprovalRequired);
 };
 
+// The user's instructions, skills, hooks (account and safety guards) and MCP servers live in
+// COPILOT_HOME and the workspace, and the SDK loads them only with config discovery on. No-tools
+// sessions load none of them.
+export const configOptions = (noTools) => noTools
+  ? { tools: { availableTools: [] }, enableConfigDiscovery: false }
+  : { enableConfigDiscovery: true };
+
 function makeSessionOptions(params, state, client, noTools, elicitation) {
   return {
     workingDirectory: params.cwd,
@@ -226,7 +233,7 @@ function makeSessionOptions(params, state, client, noTools, elicitation) {
       },
     }),
     experiments: { flags: featureFlags },
-    ...(noTools && { tools: { availableTools: [] }, enableConfigDiscovery: false }),
+    ...configOptions(noTools),
     // Filtering the tool catalog alone does not stop MCP startup or authentication.
     mcp: noTools
       ? { servers: {}, disabledServers: [...new Set([...builtinMcpServers, ...params.mcpServers.map(({ name }) => name)])] }

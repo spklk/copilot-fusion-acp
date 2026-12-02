@@ -97,6 +97,8 @@ test("no-tools mode does not forward ACP MCP server configs on create or load", 
   await enabled.api.request("session/new", params);
   assert.equal(enabled.created[0].mcp.servers.local.command, local.command);
   assert.equal(enabled.created[0].mcp.servers.remote.url, remote.url);
+  assert.equal(enabled.created[0].enableConfigDiscovery, true);
+  assert.equal(enabled.created[0].tools, undefined);
 });
 
 test("requires verified manual permission mode on both create and load", async (t) => {

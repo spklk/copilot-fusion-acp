@@ -100,7 +100,7 @@ the plist stays until you remove it with
 |---|---|
 | `COPILOT_FUSION_CLI` | Path to the Copilot CLI. By default, the adapter looks for `copilot` on `PATH`, then in `/opt/homebrew/bin`, `/usr/local/bin`, and `~/.local/bin`. On Windows, the adapter runs the script that an npm `copilot.cmd` points to. |
 | `COPILOT_FUSION_NODE` | Path to Node.js. On macOS and Linux, the launcher tries `PATH`, then Homebrew and `/usr/local/bin`. On Windows, it tries the standard Program Files installation. For any other installation, set this to the absolute path of `node.exe`. |
-| `COPILOT_HOME` | Where Copilot keeps sessions and sign-in. The default is `~/.copilot`. If this directory has a `.copilot-home/` from an older install, the adapter uses it unless you set `COPILOT_HOME`. The adapter saves model choices in `.state/model-selections/`, or in `.copilot-home/fusion-acp-models/` when it uses the older location. |
+| `COPILOT_HOME` | Where Copilot keeps sessions, sign-in, and your instructions, skills, hooks and MCP servers. The default is `~/.copilot`, the same home as the Copilot CLI. The adapter saves model choices in `.state/model-selections/`. |
 | `COPILOT_FUSION_NO_TOOLS=1` | Start and resume sessions without tools. The adapter then ignores the MCP servers that the client passes, and turns off MCP discovery and Copilot's bundled MCP servers. |
 | `COPILOT_FUSION_TRACE=1` | Log Fusion routing events to stderr. The log has no prompt content. |
 | `COPILOT_FUSION_QUOTA_PORT` | Port of the [quota endpoint](#show-your-copilot-quota-in-t3-code). The default is `41487`. Set `off` to turn the endpoint off. |
@@ -160,6 +160,28 @@ the switch. It does not compact the conversation for you.
 If Copilot has not finished a turn after 30 minutes of work, the adapter stops it. Time spent
 waiting for your answer to a question or approval does not count. When you switch
 providers in T3 Code, T3 carries the transcript over, but not Copilot's own session state.
+
+### Instructions, skills and hooks
+
+Sessions load the same configuration as the Copilot CLI: instruction files, skills, hooks and MCP
+servers from `COPILOT_HOME` and the workspace. Sessions started with `COPILOT_FUSION_NO_TOOLS=1`
+load none of it. To see what a session loads, run `npm run check-config -- --cwd <folder>`. To make
+it fail when something is missing, add `--expect-instructions <path>`, `--expect-hook <file name>`
+or `--min-skills <n>`. `--probe denied` confirms that account-guard's `preToolUse` hook blocks its
+self-test command, and `--probe allowed` that no hook blocks `true`. Neither probe runs anything.
+With `COPILOT_FUSION_NO_TOOLS=1` it checks a session built like the adapter's no-tools sessions,
+which load no configuration. It then checks the session's own tool list instead of the probe:
+the list must be reported and hold no shell tool.
+
+Versions before 0.6 kept sessions in `.copilot-home/` inside the clone, where none of this
+configuration loads. Quit T3 Code, then run `npm run migrate-home` to copy those sessions and model
+choices to `COPILOT_HOME`. It leaves the old folder unchanged and skips sessions open in a running
+process. In the new home it only replaces a copy an earlier run made that nothing has written to
+since, and only while no session in the new home is open. It moves the replaced copy to
+`session-state.replaced/` rather than deleting it, and moves it back if the new copy can't take its place. It then checks that
+a migrated session resumes. If you can't stop the old adapter, pass
+`--allow-running` and run it again once the adapter has stopped. Then restart the quota service if
+you use it.
 
 ## Development
 

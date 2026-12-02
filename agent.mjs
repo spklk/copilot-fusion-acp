@@ -1,19 +1,13 @@
 #!/usr/bin/env node
 import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { ndJsonStream } from "@agentclientprotocol/sdk";
 import { fusionAgent } from "./adapter.mjs";
-import { copilotClient, extendPath, legacyHome, samePath, useLegacyHome } from "./copilot-setup.mjs";
+import { copilotClient, extendPath, selectionsDirectory } from "./copilot-setup.mjs";
 import { modelSelections } from "./model-selections.mjs";
 import { quotaPort, quotaReader, readCopilotAccount, servesQuota, startQuotaServer } from "./quota-server.mjs";
 
 extendPath();
-useLegacyHome();
-const selectionsDirectory = process.env.COPILOT_HOME && samePath(resolve(process.env.COPILOT_HOME), resolve(legacyHome))
-  ? join(legacyHome, "fusion-acp-models")
-  : fileURLToPath(new URL(".state/model-selections/", import.meta.url));
 mkdirSync(selectionsDirectory, { recursive: true, mode: 0o700 });
 const sdk = copilotClient();
 // T3 Code reads Copilot's quota from this local endpoint; see the README. It starts once the

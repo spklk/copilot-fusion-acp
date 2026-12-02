@@ -1,6 +1,6 @@
 import { accessSync, constants, existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CopilotClient, RuntimeConnection } from "@microsoft/copilot-sdk";
 
@@ -50,12 +50,13 @@ export function findCopilotCli() {
   throw new Error("Copilot CLI not found. Install it or set COPILOT_FUSION_CLI to its path.");
 }
 
-// Copilot keeps sessions and sign-ins in COPILOT_HOME, by default ~/.copilot. An older install of
-// this adapter kept them in `.copilot-home/` inside the clone, which is still used if it exists.
+// Copilot keeps sessions, sign-ins, instructions, skills and hooks in COPILOT_HOME, by default
+// ~/.copilot, the same home as the Copilot CLI. Older installs of this adapter kept sessions in
+// `.copilot-home/` inside the clone, where none of the user's instructions, skills or hooks load;
+// `npm run migrate-home` copies its sessions and model choices over.
 export const legacyHome = fileURLToPath(new URL(".copilot-home/", import.meta.url));
-export function useLegacyHome() {
-  if (!process.env.COPILOT_HOME && existsSync(legacyHome)) process.env.COPILOT_HOME = legacyHome;
-}
+export const copilotHome = () => resolve(process.env.COPILOT_HOME || join(homedir(), ".copilot"));
+export const selectionsDirectory = fileURLToPath(new URL(".state/model-selections/", import.meta.url));
 
 export function copilotClient() {
   return new CopilotClient({
