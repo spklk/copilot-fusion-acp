@@ -136,12 +136,24 @@ test("returns Copilot's lost-session error with the code T3 restarts on", async 
     error.code === -32603 && /session not found/.test(error.data.details));
 });
 
-test("stops Copilot's work when a turn times out", async (t) => {
-  const session = fakeSession({ turn: async () => { throw new Error("Timeout after 1800000ms waiting for session.idle"); } });
+test("never stops a long turn on its own, like T3's other providers", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  let finish;
+  let started;
+  const sent = new Promise((resolve) => { started = resolve; });
+  const session = fakeSession({ turn: () => new Promise((resolve) => { finish = resolve; started(); }) });
   const { api } = await harness(t, { sessions: [session] });
   const { sessionId } = await api.request("session/new", workspace);
-  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /did not finish within 30 minutes/);
-  assert.equal(session.aborts, 1);
+  let settled = false;
+  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  prompt.finally(() => { settled = true; }).catch(() => {});
+  await Promise.race([sent, prompt.then(() => { throw new Error("The turn ended before Copilot got the prompt."); })]);
+  t.mock.timers.tick(6 * 60 * 60_000);
+  for (let i = 0; i < 5; i += 1) await tick();
+  assert.equal(settled, false);
+  assert.equal(session.aborts, 0);
+  finish(reply());
+  assert.equal((await prompt).stopReason, "end_turn");
 });
 
 test("delivers a background subagent's completion after the parent turn ends", async (t) => {
@@ -349,82 +361,68 @@ test("restores the selection when a different tier is pending, and Fusion left o
   assert.deepEqual(session.switches.map(({ model, settings }) => `${model}:${settings.fusionTier ?? ""}`), ["fusion:high", "fusion:high", "auto:", "auto:"]);
 });
 
-test("withdraws an open permission request when a turn times out", async (t) => {
+test("withdraws an open permission request when a turn fails", async (t) => {
   let decision;
+  let shown;
+  const asked = new Promise((resolve) => { shown = resolve; });
   const session = fakeSession({ turn: async (s) => {
-    decision = s.options.permissions.onRequest({ kind: "shell", fullCommandText: "ls" });
-    await tick();
-    throw new Error("Timeout after 1800000ms waiting for session.idle");
+    s.emit({ type: "user.message", data: { messageId: "u1" } });
+    decision = s.options.permissions.onRequest({ kind: "shell", fullCommandText: "ls" }, { requestId: "q1" });
+    await asked;
+    throw new Error("Copilot stopped responding");
   } });
   const { api } = await harness(t, {
     sessions: [session],
-    setup: (app) => app.onRequest("session/request_permission", () => new Promise(() => {})),
+    setup: (app) => app.onRequest("session/request_permission", ({ signal }) => { shown(signal); return new Promise(() => {}); }),
   });
   const { sessionId } = await api.request("session/new", workspace);
-  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), /did not finish within 30 minutes/);
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), (error) =>
+    /Copilot stopped responding/.test(error.data.details));
   assert.deepEqual(await decision, { kind: "reject" });
+  const signal = await asked;
+  for (let i = 0; i < 5 && !signal.aborted; i += 1) await tick();
+  assert.equal(signal.aborted, true);
 });
 
-test("pauses the turn limit while a question waits, and keeps the stop's events in the timed-out turn", async (t) => {
+test("keeps a turn open while a question waits for hours, then finishes it", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
-  const minutes = (n) => t.mock.timers.tick(n * 60_000);
   let answer;
   let asked;
+  let received;
   const opened = new Promise((resolve) => { asked = resolve; });
   const session = fakeSession({ turn: async (s) => {
     s.emit({ type: "user.message", data: { messageId: "u1" } });
     s.emit({ type: "tool.execution_start", data: { toolCallId: "ask1", toolName: "ask_user", arguments: { message: "Go?" } } });
-    minutes(20);
-    await s.options.interaction.onElicitationRequest({ mode: "form", message: "Go?" });
-    return new Promise(() => {});
+    received = await s.options.interaction.onElicitationRequest({ mode: "form", message: "Go?" });
+    return reply();
   } });
-  let stopped;
-  session.abort = async () => {
-    session.aborts += 1;
-    await tick();
-    session.emit({ type: "session.info", data: { infoType: "cancellation", message: "Operation cancelled by user" } });
-    session.emit({ type: "agent.interrupted", data: { toolCallIds: ["ask1"] } });
-    stopped = () => session.emit({ type: "assistant.idle", data: { aborted: true } });
-  };
-  const { api, updates } = await harness(t, {
+  const { api } = await harness(t, {
     sessions: [session],
     capabilities: { elicitation: { form: {} } },
     setup: (app) => app.onRequest("elicitation/create", () => new Promise((resolve) => { answer = resolve; asked(); })),
   });
   const { sessionId } = await api.request("session/new", workspace);
-  let settled = false;
   const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
-  prompt.catch(() => {}).finally(() => { settled = true; });
   await opened;
-  minutes(60);
-  answer({ action: "accept", content: {} });
+  t.mock.timers.tick(4 * 60 * 60_000);
   for (let i = 0; i < 5; i += 1) await tick();
-  minutes(9);
-  for (let i = 0; i < 5; i += 1) await tick();
-  assert.equal(settled, false);
-  minutes(1);
-  for (let i = 0; i < 5; i += 1) await tick();
-  // Copilot confirms the stop with its idle event, after the abort call has returned.
-  assert.equal(session.aborts, 1);
-  assert.equal(settled, false);
-  stopped();
-  await assert.rejects(prompt, /did not finish within 30 minutes of work, so the turn was stopped\.$/);
-  assert.ok(updates.some(({ title }) => title === "Operation cancelled by user"));
-  assert.ok(updates.some(({ toolCallId, status }) => toolCallId === "ask1" && status === "failed"));
+  answer({ action: "accept", content: { go: "yes" } });
+  assert.equal((await prompt).stopReason, "end_turn");
+  assert.deepEqual(received, { action: "accept", content: { go: "yes" } });
+  assert.equal(session.aborts, 0);
 });
 
-test("Cancel ends a timed-out turn's wait for Copilot to confirm the stop", async (t) => {
+test("closes a tool that Copilot reports as interrupted without a completion", async (t) => {
   const session = fakeSession({ turn: async (s) => {
     s.emit({ type: "user.message", data: { messageId: "u1" } });
-    throw new Error("Timeout after 1800000ms waiting for session.idle");
+    s.emit({ type: "tool.execution_start", data: { toolCallId: "sh1", toolName: "bash", arguments: { command: "sleep 600" } } });
+    s.emit({ type: "agent.interrupted", data: { toolCallIds: ["sh1"] } });
+    return reply();
   } });
-  const { api } = await harness(t, { sessions: [session] });
+  const { api, updates } = await harness(t, { sessions: [session] });
   const { sessionId } = await api.request("session/new", workspace);
-  const prompt = api.request("session/prompt", { sessionId, prompt: text("Hi") });
-  while (!session.aborts) await tick();
-  await api.notify("session/cancel", { sessionId });
-  assert.equal((await prompt).stopReason, "cancelled");
-  assert.equal(session.aborts, 1);
+  await api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  assert.ok(updates.some(({ toolCallId, status }) => toolCallId === "sh1" && status === "failed"));
 });
 
 test("identifies the MCP server separately from its form or URL and links only Copilot's own question", async (t) => {
