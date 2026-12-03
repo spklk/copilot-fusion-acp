@@ -63,7 +63,19 @@ async function fixture(t, { reportFusion = true, changes = [highChange], stored 
           name: "GPT-6 Luna",
           defaultReasoningEffort: "medium",
           supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
-          billing: { tokenPrices: { longContext: { maxPromptTokens: 872000 } } },
+          modelPickerPriceCategory: "low",
+          billing: {
+            tokenPrices: {
+              inputPrice: 10, outputPrice: 50, cacheReadPrice: 1, cacheWritePrice: 12.5,
+              maxPromptTokens: 272000, batchSize: 1000000,
+              longContext: { inputPrice: 20, outputPrice: 75, cacheReadPrice: 2, cacheWritePrice: 25, maxPromptTokens: 872000 },
+            },
+          },
+        },
+        {
+          id: "mai-code-1.1-flash",
+          name: "MAI Code 1.1 Flash",
+          billing: { tokenPrices: { inputPrice: 20, outputPrice: 120, maxPromptTokens: 128000, batchSize: 1000000 } },
         },
         { id: "unavailable", name: "Disabled model", policy: { state: "disabled" } },
         { id: "hydrafusion", name: "Legacy Fusion alias" },
@@ -106,7 +118,7 @@ async function selectHigh(api) {
     { id: "context", category: "model_config", currentValue: "default" },
   ]);
   assert.deepEqual(opened.configOptions[0].options.map(({ value }) => value), [
-    "fusion", "auto", "gpt-6-luna",
+    "fusion", "auto", "gpt-6-luna", "mai-code-1.1-flash",
   ]);
   await api.request("session/set_config_option", {
     sessionId: opened.sessionId, configId: "effort", value: "high",
@@ -177,6 +189,35 @@ test("switches from Fusion to a named model with reasoning effort and plain Auto
     { id: "auto", settings: { autoTier: null, reasoningEffort: null } },
   ]);
   assert.deepEqual(updates.filter(({ content }) => content).map(({ content }) => content.text), ["Final reply", "Final reply"]);
+});
+
+test("names each model's context sizes and describes them with their prices", async (t) => {
+  const { api, switches } = await fixture(t);
+  await api.request("session/new", workspace);
+  const luna = await api.request("session/set_config_option", {
+    sessionId: prompt.sessionId, configId: "model", value: "gpt-6-luna",
+  });
+  assert.deepEqual(luna.configOptions.at(-1).options, [
+    { value: "default", name: "272K", description: "Low cost. Credits per 1M tokens: input 10 · output 50 · cache read 1 · cache write 12.5" },
+    { value: "long_context", name: "872K", description: "Low cost. Credits per 1M tokens: input 20 · output 75 · cache read 2 · cache write 25" },
+  ]);
+  const flash = await api.request("session/set_config_option", {
+    sessionId: prompt.sessionId, configId: "model", value: "mai-code-1.1-flash",
+  });
+  assert.deepEqual(flash.configOptions.at(-1), {
+    category: "model_config", id: "context", name: "Context", type: "select", currentValue: "default",
+    options: [{ value: "default", name: "128K", description: "Credits per 1M tokens: input 20 · output 120" }],
+  });
+  const count = switches.length;
+  const same = await api.request("session/set_config_option", {
+    sessionId: prompt.sessionId, configId: "context", value: "default",
+  });
+  assert.equal(same.configOptions.at(-1).currentValue, "default");
+  assert.equal(switches.length, count);
+  assert.deepEqual(switches.at(-1), { id: "mai-code-1.1-flash", settings: { reasoningEffort: null } });
+  await assert.rejects(api.request("session/set_config_option", {
+    sessionId: prompt.sessionId, configId: "context", value: "long_context",
+  }), (error) => /context size this model supports/.test(error.data?.message));
 });
 
 test("loads a named model selected after Fusion without restoring the older tier", async (t) => {

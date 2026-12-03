@@ -30,7 +30,11 @@ affiliated with it. It depends on [undocumented Copilot settings](#compatibility
 
    - **Effort** sets the Fusion tier: **Standard**, **High**, or **Max**.
    - **Reasoning Effort** sets a named model's reasoning level.
-   - **Context** switches between **Default** and **Long context**.
+   - **Context** switches between **Default** and **Long context**. For a named model, each
+     choice is named by its context window (for example **272K** and **872K**) and shows the
+     model's cost category and the price in AI credits per million tokens, as VS Code's model
+     picker does. A model with one context window shows it as the only choice, so its size and
+     price stay visible.
 
 The adapter saves your model and options, and restores them when you reopen the session.
 

@@ -13,11 +13,38 @@ const routingIds = { standard: "balance", high: "hydrafusion", max: "hydrafusion
 const sdkWaitMs = 2 ** 52;
 const legacyTier = (id) => tiers.find((tier) => `fusion-${tier}` === id);
 const tierForRoutingId = (id) => tiers.find((tier) => routingIds[tier] === id);
-const fusionEntry = { name: "Copilot Fusion", longContext: true, efforts: [] };
 const contextTiers = [
   { value: "default", name: "Default" },
   { value: "long_context", name: "Long context" },
 ];
+const fusionEntry = { name: "Copilot Fusion", longContext: true, efforts: [], context: contextTiers };
+const priceCategories = { low: "Low cost", medium: "Medium cost", high: "High cost", very_high: "Very high cost" };
+const priceFields = [
+  ["input", "inputPrice"], ["output", "outputPrice"], ["cache read", "cacheReadPrice"],
+  ["cache write", "cacheWritePrice"], ["1-hour cache write", "cacheWrite1hPrice"],
+];
+const tokenCount = (count) => count >= 1e6 ? `${+(count / 1e6).toFixed(2)}M` : `${Math.round(count / 1000)}K`;
+
+// The cost of one context tier, as VS Code's model picker shows it. Copilot prices every model in
+// AI credits (`models.listTokenPriceUnits`), per batch of `batchSize` tokens.
+function priceText(tier, batchSize, category) {
+  const prices = priceFields.filter(([, key]) => Number.isFinite(tier[key])).map(([label, key]) => `${label} ${tier[key]}`);
+  return [
+    priceCategories[category],
+    prices.length > 0 && `Credits per ${tokenCount(batchSize ?? 1e6)} tokens: ${prices.join(" · ")}`,
+  ].filter(Boolean).join(". ") || undefined;
+}
+
+// A priced model offers its context sizes, each named by its size and described by its prices. A
+// model with one size gets a one-choice option, so the picker still shows its size and prices.
+function contextChoices(prices, category) {
+  if (!prices) return undefined;
+  const choice = (value, fallback, tier) => {
+    const description = priceText(tier, prices.batchSize, category);
+    return { value, name: tier.maxPromptTokens ? tokenCount(tier.maxPromptTokens) : fallback, ...(description && { description }) };
+  };
+  return [choice("default", "Standard", prices), ...(prices.longContext ? [choice("long_context", "Long context", prices.longContext)] : [])];
+}
 // Without HYDRAFUSION_LONG_CONTEXT, Fusion routing drops the session's context tier. The runtime
 // streams staged Fusion phases only for its own CLI unless HYDRAFUSION_STAGED_STREAMING is set,
 // as VS Code does.
@@ -26,12 +53,13 @@ const builtinMcpServers = ["github-mcp-server", "githubiq"];
 
 async function modelCatalog(sdk) {
   const options = new Map([["fusion", fusionEntry]]);
-  for (const { id, name, policy, billing, supportedReasoningEfforts, defaultReasoningEffort } of await sdk.listModels()) {
+  for (const { id, name, policy, billing, modelPickerPriceCategory, supportedReasoningEfforts, defaultReasoningEffort } of await sdk.listModels()) {
     if (policy?.state === "disabled" || ["fusion", "hydrafusion", "hydrafusion-max"].includes(id)) continue;
     if (!options.has(id)) {
       options.set(id, {
         name: name ?? id,
         longContext: !!billing?.tokenPrices?.longContext,
+        context: contextChoices(billing?.tokenPrices, modelPickerPriceCategory),
         efforts: Array.isArray(supportedReasoningEfforts) ? supportedReasoningEfforts : [],
         defaultEffort: defaultReasoningEffort,
       });
@@ -41,6 +69,7 @@ async function modelCatalog(sdk) {
 }
 
 const supportsLongContext = (state, model = state.model) => state.catalog.get(model)?.longContext === true;
+const contextOptionsFor = (state, model = state.model) => state.catalog.get(model)?.context ?? [];
 const contextTierFor = (state, model = state.model) =>
   supportsLongContext(state, model) ? state.contextTier : undefined;
 const supportedEffortsFor = (state, model = state.model) =>
@@ -78,13 +107,13 @@ function config(state) {
       type: "select",
       currentValue: reasoningEffort,
       options: efforts.map((value) => ({ value, name: value })),
-    }] : []), ...(supportsLongContext(state) ? [{
+    }] : []), ...(contextOptionsFor(state).length > 0 ? [{
       category: "model_config",
       id: "context",
       name: "Context",
       type: "select",
-      currentValue: state.contextTier,
-      options: contextTiers,
+      currentValue: contextTierFor(state) ?? "default",
+      options: contextOptionsFor(state),
     }] : [])],
   };
 }
@@ -608,7 +637,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     onInitialize({ clientInfo: params.clientInfo });
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.5.6" },
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.7.0" },
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
@@ -641,9 +670,9 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       next.fusionTier = params.value;
     } else if (params.configId === "reasoning_effort" && supportedEffortsFor(state).includes(params.value)) {
       next.reasoningEffort = params.value;
-    } else if (params.configId === "context" && supportsLongContext(state) &&
-      contextTiers.some(({ value }) => value === params.value)) {
-      next.contextTier = params.value;
+    } else if (params.configId === "context" && contextOptionsFor(state).some(({ value }) => value === params.value)) {
+      // A model's only context size is offered to show its size and prices; choosing it changes nothing.
+      if (supportsLongContext(state)) next.contextTier = params.value;
     } else {
       throw RequestError.invalidParams({
         message: params.configId === "context" ? "Select a context size this model supports."
