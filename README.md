@@ -169,7 +169,10 @@ providers in T3 Code, T3 carries the transcript over, but not Copilot's own sess
 
 Sessions load the same configuration as the Copilot CLI: instruction files, skills, hooks and MCP
 servers from `COPILOT_HOME` and the workspace. Sessions started with `COPILOT_FUSION_NO_TOOLS=1`
-load none of it. To see what a session loads, run `npm run check-config -- --cwd <folder>`. To make
+load none of it. Like `copilot --acp`, the adapter offers the session's skills as slash commands,
+so T3 Code lists them in its `/` menu. A prompt that starts with one, such as `/my-skill some input`,
+runs the skill as Copilot expands it, and the thread keeps the command as you typed it.
+To see what a session loads, run `npm run check-config -- --cwd <folder>`. To make
 it fail when something is missing, add `--expect-instructions <path>`, `--expect-hook <file name>`
 or `--min-skills <n>`. `--probe denied` confirms that account-guard's `preToolUse` hook blocks its
 self-test command, and `--probe allowed` that no hook blocks `true`. Neither probe runs anything.

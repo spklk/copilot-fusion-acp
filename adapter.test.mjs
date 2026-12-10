@@ -12,7 +12,7 @@ const highChange = {
   type: "session.model_change", data: { newModel: "auto", autoTierIdCompat: "hydrafusion" },
 };
 
-async function fixture(t, { reportFusion = true, changes = [highChange], stored = new Map() } = {}) {
+async function fixture(t, { reportFusion = true, changes = [highChange], stored = new Map(), skills = [], expectPrompt = "Check the example" } = {}) {
   let handler;
   let options;
   let tier;
@@ -20,6 +20,8 @@ async function fixture(t, { reportFusion = true, changes = [highChange], stored 
   let decision;
   const updates = [];
   const switches = [];
+  const sent = [];
+  const invoked = [];
   const session = {
     sessionId: prompt.sessionId,
     permissionModeResult: { success: true, mode: "manual" },
@@ -31,6 +33,14 @@ async function fixture(t, { reportFusion = true, changes = [highChange], stored 
     rpc: { model: {
       getCurrent: async () => ({ modelId: model, fusionTier: tier }),
       switchTo: async ({ modelId, ...settings }) => { await session.setModel(modelId, settings); return { modelId }; },
+    }, commands: {
+      list: async ({ includeSkills, includeBuiltins }) => ({
+        commands: [...(includeSkills ? skills : []), ...(includeBuiltins ? [{ name: "compact", kind: "builtin" }] : [])],
+      }),
+      invoke: async (request) => {
+        invoked.push(request);
+        return { kind: "agent-prompt", prompt: `Skill ${request.name} expanded: ${request.input}`, displayPrompt: `/${request.name} ${request.input}` };
+      },
     } },
     getEvents: async () => [
       { type: "session.start", data: { selectedModel: "auto", autoTier: "balance" } },
@@ -42,8 +52,9 @@ async function fixture(t, { reportFusion = true, changes = [highChange], stored 
       handler = listener;
       return () => { handler = undefined; };
     },
-    async sendAndWait({ prompt: text }) {
-      assert.equal(text, "Check the example");
+    async sendAndWait(message) {
+      sent.push(message);
+      assert.equal(message.prompt, expectPrompt);
       decision = await options.permissions.onRequest({ kind: "shell", fullCommandText: "pwd" });
       handler({ type: "session.usage_info", agentId: "subagent", data: { currentTokens: 1, tokenLimit: 128000 } });
       handler({ type: "session.usage_info", data: { currentTokens: 15500, tokenLimit: 872000 } });
@@ -106,7 +117,7 @@ async function fixture(t, { reportFusion = true, changes = [highChange], stored 
   const connection = app.connect(fusionAgent(sdk, { selections }));
   t.after(() => connection.close());
   await connection.agent.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-  return { api: connection.agent, updates, switches, decision: () => decision, options: () => options };
+  return { api: connection.agent, updates, switches, sent, invoked, decision: () => decision, options: () => options };
 }
 
 const workspace = { cwd: process.cwd(), mcpServers: [] };
@@ -144,6 +155,41 @@ test("reports an unconfirmed Fusion High route without withdrawing the reply", a
   assert.equal(warning.title, "Copilot did not confirm Copilot Fusion High routing for this turn");
   assert.equal(warning.status, "failed");
   assert.equal(updates.at(-1).content.text, "Final reply");
+});
+
+const skills = [{
+  name: "review-change", kind: "skill", description: "Review the current change", input: { hint: "what to review" },
+}];
+const skillPrompt = (text) => ({ ...prompt, prompt: [{ type: "text", text }] });
+
+test("offers Copilot's skills as commands and sends a chosen one as Copilot expands it", async (t) => {
+  const { api, updates, sent, invoked } = await fixture(t, { skills, expectPrompt: "Skill review-change expanded: the diff" });
+  await api.request("session/new", workspace);
+  assert.deepEqual(updates, [{
+    sessionUpdate: "available_commands_update",
+    availableCommands: [{ name: "review-change", description: "Review the current change", input: { hint: "what to review" } }],
+  }]);
+  assert.equal((await api.request("session/prompt", skillPrompt("/review-change the diff"))).stopReason, "end_turn");
+  assert.deepEqual(invoked, [{ name: "review-change", input: "the diff" }]);
+  assert.deepEqual(sent.map(({ prompt: text, displayPrompt }) => ({ text, displayPrompt })), [
+    { text: "Skill review-change expanded: the diff", displayPrompt: "/review-change the diff" },
+  ]);
+});
+
+test("sends a slash prompt that names no skill unchanged", async (t) => {
+  const { api, sent, invoked } = await fixture(t, { skills, expectPrompt: "/compact now" });
+  await api.request("session/new", workspace);
+  assert.equal((await api.request("session/prompt", skillPrompt("/compact now"))).stopReason, "end_turn");
+  assert.deepEqual(invoked, []);
+  assert.equal(sent[0].displayPrompt, undefined);
+});
+
+test("offers the skills of a reopened session after its history", async (t) => {
+  const { api, updates } = await fixture(t, { skills });
+  await api.request("session/load", { ...workspace, sessionId: prompt.sessionId });
+  assert.deepEqual(updates.map(({ sessionUpdate }) => sessionUpdate), [
+    "user_message_chunk", "agent_message_chunk", "available_commands_update",
+  ]);
 });
 
 test("reapplies the journal's Fusion tier and replays conversation on load", async (t) => {

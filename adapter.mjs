@@ -393,6 +393,35 @@ const unlessCancelled = (signal, promise) => new Promise((resolve, reject) => {
   signal.addEventListener("abort", stop, { once: true });
   promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
 });
+// Copilot's skills as ACP commands, the way `copilot --acp` offers them: T3 lists them in its "/"
+// menu and sends a chosen one back as "/name input". Returns the names, empty if listing failed.
+async function offerSkills(client, sessionId, session) {
+  const names = new Set();
+  if (!session.rpc?.commands?.list) return names; // a runtime without a command list offers none
+  try {
+    const { commands } = await withDeadline(
+      session.rpc.commands.list({ includeSkills: true, includeBuiltins: false, includeClientCommands: false }),
+      checkTimeoutMs, "Copilot did not list its skills in time.");
+    const skills = commands.filter(({ kind }) => kind === "skill");
+    for (const { name } of skills) names.add(name);
+    if (skills.length) {
+      await client.notify("session/update", { sessionId, update: {
+        sessionUpdate: "available_commands_update",
+        availableCommands: skills.map(({ name, description, input }) => ({
+          name, description, ...(input?.hint ? { input: { hint: input.hint } } : {}),
+        })),
+      } });
+    }
+  } catch (error) {
+    console.error("Could not offer Copilot's skills as commands:", error.message);
+  }
+  return names;
+}
+// "/name input" naming one of the session's skills, as Copilot's command invocation takes it.
+function skillInvocation(prompt, names) {
+  const [, name, input] = /^\/(\S+)\s*([\s\S]*)$/.exec(prompt.trim()) ?? [];
+  return name && names.has(name) ? { name, ...(input ? { input } : {}) } : undefined;
+}
 const count = (value) => (typeof value === "number" ? value.toLocaleString("en-US") : "?");
 
 function needsCompaction(state, model, confirmation = {}) {
@@ -500,6 +529,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     streams: createSessionStreams(),
     pending: new Map(),
     foreignTools: new Set(),
+    skills: new Set(),
     prompted: false,
   });
   const create = async ({ params, client }, sessionId, saved) => {
@@ -539,6 +569,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     listen(state, client, state.session.sessionId);
     sessions.set(state.session.sessionId, state);
     if (retired) await noticeRetired(client, state.session.sessionId, state, retired);
+    state.skills = await offerSkills(client, state.session.sessionId, state.session);
     return { ...(sessionId ? {} : { sessionId: state.session.sessionId }), ...config(state) };
   };
   const load = async ({ params, client }) => {
@@ -607,6 +638,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       throw runtimeError(error);
     }
     sessions.set(params.sessionId, state);
+    state.skills = await offerSkills(client, params.sessionId, state.session);
     return config(state);
   };
   const close = (id) => {
@@ -637,7 +669,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     onInitialize({ clientInfo: params.clientInfo });
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.7.0" },
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.8.0" },
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
@@ -750,6 +782,17 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         await setModel(state.session, state);
       }
       if (cancel.signal.aborted) return await cancelled();
+      // A skill command is sent as the prompt Copilot expands it to; the timeline keeps the command.
+      // Expanded before the first prompt is recorded, so a Cancel here leaves the session new.
+      let message = { prompt };
+      const skill = skillInvocation(prompt, state.skills);
+      if (skill) {
+        const expanded = await unlessCancelled(cancel.signal, state.session.rpc.commands.invoke(skill));
+        if (cancel.signal.aborted) return await cancelled();
+        if (expanded?.kind === "agent-prompt") {
+          message = { prompt: expanded.prompt, displayPrompt: expanded.displayPrompt || prompt };
+        }
+      }
       if (!state.prompted) {
         await recordFirstPromptBeforeSend(params.sessionId, state);
         if (cancel.signal.aborted) {
@@ -776,7 +819,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       const clientTurnId = crypto.randomUUID();
       Object.assign(state.turn, { clientTurnId, sent: true });
       const result = await unlessCancelled(cancel.signal,
-        Promise.race([state.session.sendAndWait({ prompt, clientTurnId }, sdkWaitMs), agentIdle]));
+        Promise.race([state.session.sendAndWait({ ...message, clientTurnId }, sdkWaitMs), agentIdle]));
       const { routing } = state.turn;
       if (cancel.signal.aborted) return await cancelled();
       let current;
