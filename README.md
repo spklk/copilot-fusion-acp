@@ -5,10 +5,15 @@ This adapter lets you use GitHub Copilot, including the effort levels of Copilot
 (ACP) client. It runs on the Copilot SDK (`@microsoft/copilot-sdk`) and your existing Copilot
 sign-in.
 
-Copilot's built-in ACP mode (`copilot --acp`) has no Fusion effort levels. This adapter offers
-**Standard**, **High**, and **Max** for **Copilot Fusion**. You can also select **Auto** or a
-named model from your Copilot catalog. Models that support them also offer reasoning effort
-and long context.
+With this adapter you can switch between Fusion **Standard**, **High**, and **Max** in the
+thread's model picker. Standard shows which model Copilot chose and why. When Fusion runs
+multiple phases, you can see which model handled each one, where the final answer came from,
+and the judge's verdict if a judge ran. You can also select **Auto** or a named Copilot model,
+with reasoning effort and long context where supported.
+
+If you only need to set the Fusion tier at launch, Copilot's built-in ACP mode has accepted
+`--fusion-tier standard|high|max` since [CLI 1.0.124](https://github.com/github/copilot-cli/releases/tag/v1.0.124).
+In CLI 1.0.125, stock `copilot --acp` did not advertise a Fusion tier picker when opening a session.
 
 This is an experimental project. GitHub, Microsoft, and T3 Code do not endorse it and are not
 affiliated with it. It depends on [undocumented Copilot settings](#compatibility).
