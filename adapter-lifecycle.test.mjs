@@ -136,6 +136,15 @@ test("returns Copilot's lost-session error with the code T3 restarts on", async 
     error.code === -32603 && /session not found/.test(error.data.details));
 });
 
+test("says how to continue when GPT models refuse the saved tool history", async (t) => {
+  const reported = "Execution failed: 400 Missing namespace for function_call 'read_bash'.";
+  const session = fakeSession({ turn: async () => { throw new Error(reported); } });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Hi") }), (error) =>
+    error.code === -32603 && /Select a Claude model/.test(error.data.details) && error.data.details.endsWith(reported));
+});
+
 test("never stops a long turn on its own, like T3's other providers", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   let finish;

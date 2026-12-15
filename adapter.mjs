@@ -1,5 +1,5 @@
 import { AgentApp, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
-import { COPILOT_META_KEY, createSessionStreams, createTurnStream, isReview } from "./turn-stream.mjs";
+import { COPILOT_META_KEY, createSessionStreams, createTurnStream, errorAdvice, isReview } from "./turn-stream.mjs";
 
 const tiers = ["standard", "high", "max"];
 const tierLabels = {
@@ -343,9 +343,12 @@ const selectionOf = (state) => ({
 
 // Errors from Copilot keep JSON-RPC's internal-error code with the message as `details`, which is
 // how T3 recognizes a lost Copilot session and restarts it.
-const runtimeError = (error) => (error instanceof RequestError ? error
-  : new RequestError(-32603, error.message, { details: error.message }));
 const failure = (message, extra = {}) => new RequestError(-32603, message, { details: message, ...extra });
+const runtimeError = (error) => {
+  if (error instanceof RequestError) return error;
+  const advice = errorAdvice(error.message);
+  return failure(advice ? `${advice} Copilot reported: ${error.message}` : error.message);
+};
 
 async function requireManualPermissions(session) {
   const result = session.permissionModeResult ?? await session.rpc.permissions.getMode();

@@ -166,6 +166,12 @@ adapter shows a warning. It then restores your selection before it sends the nex
 conversation is longer than the context window of the model you switch to, the adapter refuses
 the switch. It does not compact the conversation for you.
 
+Copilot sometimes saves a tool call incompletely, and GPT models then refuse the whole conversation
+with `Missing namespace for function_call`
+([reported](https://github.com/github/copilot-cli/issues/5400) to Copilot). Retrying does not help.
+The adapter tells you when this happens: select a Claude model and send your message again, or
+start a new thread.
+
 Turns have no time limit, as with T3 Code's other providers: a turn runs until Copilot finishes
 or you press Stop, so a long CI wait or a review that waits for you is not cut off. When you switch
 providers in T3 Code, T3 carries the transcript over, but not Copilot's own session state.

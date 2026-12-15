@@ -165,6 +165,20 @@ test("shows each Fusion phase from phase events, with the judge's verdict and un
   assert.equal(sent[6].status, "failed");
 });
 
+test("says how to continue when GPT models refuse the saved tool history", async (t) => {
+  const message = "Execution failed: 400 Missing namespace for function_call 'read_bash'. It does not exist in the default namespace.";
+  const { sent } = await run(t, [
+    { type: "session.error", data: { errorType: "query", statusCode: 400, message } },
+    { type: "session.error", agentId: "a1", data: { errorType: "query", statusCode: 400, message } },
+  ]);
+  const [main, subagent] = sent.filter(({ sessionUpdate }) => sessionUpdate === "tool_call");
+  assert.equal(main.status, "failed");
+  assert.equal(main.title, "Copilot can't continue this conversation with a GPT model");
+  assert.match(main.content[0].content.text, /Select a Claude model .* or start a new thread\.\n\nExecution failed: 400 Missing namespace/);
+  assert.match(subagent.title, /^Error: Execution failed: 400 Missing namespace/);
+  assert.doesNotMatch(subagent.content?.[0]?.content.text ?? "", /Claude/);
+});
+
 test("shows model changes, failed calls, recommendations and notices", async (t) => {
   const { sent } = await run(t, [
     { type: "session.model_change", data: { previousModel: "auto", newModel: "auto" } },

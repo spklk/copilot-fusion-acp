@@ -72,3 +72,7 @@ Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
 - The final reply is checked by delivered text at the end of a turn: it is compared with the last
   unbroken answer block, ignoring only trailing whitespace.
 - A turn that ends in an error still shows the last committed root message.
+- `Missing namespace for function_call` (*live*, CLI 1.0.125) is permanent for GPT models: Copilot
+  replays a saved call without its namespace while that tool is not loaded. A retry and another GPT
+  model failed; `claude-haiku-5.5` continued the session and compacted it, and GPT then worked again.
+  The error names only the first such call. A resume and a runtime-inserted `read_bash` both caused it.

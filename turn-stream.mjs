@@ -62,6 +62,12 @@ const recommendedTiers = {
 };
 const tokens = (usage) => usage && `Tokens: ${usage.inputTokens} in (${usage.cachedTokens ?? 0} cached), ${usage.outputTokens} out${usage.requestCount ? `, ${usage.requestCount} request(s)` : ""}`;
 const seconds = (ms) => (typeof ms === "number" ? `${(ms / 1000).toFixed(1)} s` : undefined);
+// Copilot can save a tool call without the namespace its tool search gave the tool. Once that tool is
+// no longer loaded, GPT models refuse the whole conversation, on every retry. Claude models accept it.
+const brokenToolHistory = /Missing namespace for function_call/;
+const brokenToolHistoryAdvice = "GPT models can't continue this conversation, because Copilot saved an incomplete tool call in it. " +
+  "Retrying won't help. Select a Claude model and send your message again, or start a new thread.";
+export const errorAdvice = (message) => (brokenToolHistory.test(message) ? brokenToolHistoryAdvice : undefined);
 const shorten = (value, length = 140) => (value.length > length ? `${value.slice(0, length - 1)}…` : value);
 
 function phaseOutput(content) {
@@ -397,8 +403,11 @@ export function createTurnStream({
       await card(`tier-recommendation:${next()}`, `Copilot recommends ${recommendedTiers[data.recommendedAutoTier] ?? data.recommendedAutoTier}`, "completed", [], { rawInput: data });
     },
     "session.error": async ({ data, agentId }) => {
-      await card(`notice:${next()}`, `Error: ${shorten(data.message)}`, "failed", [
-        data.message.length > 140 && data.message,
+      // A subagent has its own conversation; the advice is about the thread's.
+      const advice = agentId ? undefined : errorAdvice(data.message);
+      await card(`notice:${next()}`, advice ? "Copilot can't continue this conversation with a GPT model" : `Error: ${shorten(data.message)}`, "failed", [
+        advice && `${advice}\n`,
+        (advice || data.message.length > 140) && data.message,
         `Type: ${data.errorType}${data.statusCode ? ` · ${data.statusCode}` : ""}${data.errorCode ? ` · ${data.errorCode}` : ""}`,
         data.providerErrorCode && `Provider: ${[data.providerErrorType, data.providerErrorCode, data.providerErrorParam].filter(Boolean).join(" · ")}`,
         data.remediation && `Suggested action: ${data.remediation}`,
