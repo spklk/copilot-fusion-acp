@@ -460,9 +460,13 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     if (!state) throw new RequestError(-32002, "Fusion session not found.");
     return state;
   };
-  const requireIdle = (state) => {
+  const requireIdle = (state, busy = "Fusion session is busy.") => {
     if (state.closing) throw new RequestError(-32001, "Fusion session is closing.");
-    if (state.cancel || state.settingModel) throw new RequestError(-32001, "Fusion session is busy.");
+    if (state.cancel || state.settingModel) throw new RequestError(-32001, busy);
+  };
+  const endTurn = (turn, data) => {
+    turn.ended = true;
+    turn.agentIdle?.(data);
   };
   // Background subagent events can still arrive between turns.
   // While a reopened session replays its history, live events are held, then sent unless the
@@ -486,20 +490,30 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (!event.agentId && event.type === "session.fusion_completed") turn.routing = event.data;
       if (!event.agentId && event.type === "tool.execution_start" && event.data?.toolName === "ask_user") state.askUserToolCallId = event.data.toolCallId;
       if (event.type === "tool.execution_complete" && event.data.toolCallId === state.askUserToolCallId) state.askUserToolCallId = undefined;
-      if (!event.agentId && event.type === "user.message" && turn.sent && !turn.messageId) {
-        // Runtimes that do not echo clientTurnId leave it out; then the first message after the send is ours.
+      if (!event.agentId && event.type === "user.message" && turn.sent) {
+        // Runtimes that do not echo clientTurnId leave it out; then the first message after a send is that send's.
         const echoed = event.data?.clientTurnId;
-        if (echoed === turn.clientTurnId || echoed === undefined) turn.messageId = event.data?.messageId ?? true;
+        if (turn.steers.delete(echoed ?? (turn.echoless && turn.steers.values().next().value))) {
+          turn.steered.add(event.data?.messageId);
+          turn.heldIdle = undefined;
+        } else if (!turn.messageId && (echoed === turn.clientTurnId || echoed === undefined)) {
+          turn.messageId = event.data?.messageId ?? true;
+          turn.echoless = echoed === undefined;
+        }
       }
       if (!event.agentId && event.type === "assistant.message") {
         const origin = event.data?.originatingMessageId;
-        if (turn.messageId && (!origin || origin === turn.messageId)) {
+        if (turn.messageId && (!origin || origin === turn.messageId || turn.steered.has(origin))) {
           if (event.data?.content && !isReview(event.data.fusion)) turn.reply = event.data;
         } else {
           for (const { toolCallId } of event.data?.toolRequests ?? []) state.foreignTools.add(toolCallId);
         }
       }
-      if (!event.agentId && event.type === "assistant.idle" && turn.messageId) turn.agentIdle?.(event.data ?? {});
+      if (!event.agentId && event.type === "assistant.idle" && turn.messageId) {
+        // A steer Copilot has not started yet runs after this idle, so the turn goes on.
+        if (turn.steers.size) turn.heldIdle = event.data ?? {};
+        else endTurn(turn, event.data ?? {});
+      }
     } else if (!event.agentId && event.type === "assistant.message") {
       for (const { toolCallId } of event.data?.toolRequests ?? []) state.foreignTools.add(toolCallId);
     }
@@ -672,12 +686,14 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     onInitialize({ clientInfo: params.clientInfo });
     return {
       protocolVersion: PROTOCOL_VERSION,
-      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.8.0" },
+      agentInfo: { name: "copilot-fusion-acp", title: "Copilot Fusion", version: "0.9.0" },
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { embeddedContext: true },
         mcpCapabilities: { http: true, sse: true },
         sessionCapabilities: { close: {} },
+        // A session/prompt sent during a turn steers it.
+        _meta: { "copilot-fusion-acp": { steering: true } },
       },
     };
   });
@@ -756,9 +772,32 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     }
     state.prompted = true;
   };
+  // A prompt sent while Copilot works on a turn steers it: Copilot reads it at its next step, and
+  // both prompts end with that turn. A prompt that cannot steer gets the busy error T3 Code retries.
+  const steer = async (state, turn, content) => {
+    const prompt = promptText(content);
+    if (skillInvocation(prompt, state.skills)) throw new RequestError(-32001, "Agent is already processing a prompt.");
+    const outcome = state.running;
+    const clientTurnId = crypto.randomUUID();
+    turn.steers.add(clientTurnId);
+    try {
+      await state.session.send({ prompt, mode: "immediate", clientTurnId });
+    } catch (error) {
+      turn.steers.delete(clientTurnId);
+      if (!turn.steers.size && turn.heldIdle) endTurn(turn, turn.heldIdle);
+      throw runtimeError(error);
+    }
+    return outcome;
+  };
   agent.onRequest("session/prompt", async ({ params, client }) => {
     const state = find(params.sessionId);
-    requireIdle(state);
+    const turn = state.turn;
+    if (turn?.sent && !turn.ended && !state.cancel.signal.aborted && !state.closing) return steer(state, turn, params.prompt);
+    requireIdle(state, "Agent is already processing a prompt.");
+    state.running = runPrompt(state, params, client);
+    return state.running;
+  });
+  const runPrompt = async (state, params, client) => {
     const prompt = promptText(params.prompt);
     const cancel = new AbortController();
     state.cancel = cancel;
@@ -776,7 +815,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         client, sessionId: params.sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
         routeLabel: tier ? label : state.model === "auto" ? "Auto" : undefined,
       });
-      state.turn = { stream };
+      state.turn = { stream, steers: new Set(), steered: new Set() };
       // Copilot can switch models on its own (a refusal or rate-limit fallback, say).
       const before = await unlessCancelled(cancel.signal, state.session.rpc.model.getCurrent());
       if (cancel.signal.aborted) return await cancelled();
@@ -821,9 +860,15 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       });
       const clientTurnId = crypto.randomUUID();
       Object.assign(state.turn, { clientTurnId, sent: true });
-      const result = await unlessCancelled(cancel.signal,
-        Promise.race([state.session.sendAndWait({ ...message, clientTurnId }, sdkWaitMs), agentIdle]));
-      const { routing } = state.turn;
+      const turn = state.turn;
+      // Copilot can go idle before a steer reaches it; the steer then runs as a new run, which ends the turn.
+      const settled = (async () => {
+        const result = await state.session.sendAndWait({ ...message, clientTurnId }, sdkWaitMs);
+        return turn.steers.size ? agentIdle : result;
+      })();
+      const result = await unlessCancelled(cancel.signal, Promise.race([settled, agentIdle]));
+      turn.ended = true;
+      const { routing } = turn;
       if (cancel.signal.aborted) return await cancelled();
       let current;
       try {
@@ -868,7 +913,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       state.askUserToolCallId = undefined;
       settle();
     }
-  });
+  };
   agent.onNotification("session/cancel", async ({ params }) => {
     const state = sessions.get(params.sessionId);
     if (!state?.cancel || state.cancel.signal.aborted) return;

@@ -28,6 +28,7 @@ export function step(action) {
     WriteSucceeds: "Record saved",
     WriteFails: "Record not saved; prompt refused",
     Send: "Send to Copilot",
+    Steer: "Steer the running turn",
     Cancel: "Cancel",
     RuntimeFinishes: "Copilot finishes",
     Finish: "Finish the turn",

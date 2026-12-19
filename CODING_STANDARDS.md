@@ -65,6 +65,12 @@ Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
   `originatingMessageId` is that message, or untagged after it; another run's text is never the
   reply. Permission requests are rejected before the turn's message starts and for tools that a
   root message of another run requested.
+- A prompt that arrives after the turn's send and before its idle steers it: it goes to Copilot
+  with `mode: "immediate"` and its own `clientTurnId`, and its response is the turn's response.
+  The steer's message and the runs it starts belong to the turn, and an idle that comes before
+  Copilot starts a pending steer does not end the turn, since Copilot then runs the steer as a new
+  run (*live*). Nothing is sent once Cancel or Close arrived. Any other prompt during a turn, and a
+  skill command, gets `Agent is already processing a prompt.`, which T3 Code retries every second.
 - Cancel ends the ACP wait at once, and checks after a turn have a deadline, so neither a silent
   runtime nor background work can hold a prompt open.
 

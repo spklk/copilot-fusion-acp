@@ -103,6 +103,30 @@ the plist stays until you remove it with
 `launchctl bootout gui/$(id -u)/copilot-fusion-acp.quota` and
 `rm ~/Library/LaunchAgents/copilot-fusion-acp.quota.plist`.
 
+### Steer a running turn in T3 Code
+
+A message that you send while Copilot works on a turn steers that turn: Copilot reads it at its
+next step, and the turn ends with one reply that answers both. T3 Code, though, turns steering off
+for every provider that it treats as Copilot, and queues the message until the turn ends. A local
+patch to T3 Code turns steering on for this adapter:
+
+```sh
+npm run t3-steering -- apply
+```
+
+Then restart T3 Code. The patch changes one file in T3 Code's `app.asar` and keeps a copy of the
+original in `.state/t3-steering/`. Other providers keep their behavior. A T3 Code update replaces
+the patch, so run the command again after each update. If an update changed the code that the
+patch looks for, the command says so and changes nothing. On Windows, quit T3 Code first.
+
+- `npm run t3-steering -- status` shows whether T3 Code is patched.
+- `npm run t3-steering -- dry-run` checks that the installed T3 Code can be patched.
+- `npm run t3-steering -- restore` puts the original file back.
+
+The command finds T3 Code Nightly or T3 Code in the usual install locations; set `T3_APP` to the
+app or its `app.asar` to choose another. A message sent while a model check, Cancel or the end of
+a turn is still running, and a skill command, waits until the turn ends, as before.
+
 ## Configuration
 
 | Variable | Purpose |
@@ -153,6 +177,8 @@ that keep their reasoning private show none.
   [Configuration](#configuration). That way it finds both `copilot` and `gh`.
 - The adapter is tested on macOS with Copilot CLI 1.0.117 and T3 Code Nightly 0.1.14. It is not
   tested on Linux or Windows.
+- The [steering patch](#steer-a-running-turn-in-t3-code) is tested with T3 Code Nightly
+  0.1.17-nightly.20261217. A later build can need a new patch.
 
 ## Limitations
 

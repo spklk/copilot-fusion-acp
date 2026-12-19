@@ -7,13 +7,14 @@ const workspace = { cwd: process.cwd(), mcpServers: [] };
 const text = (value) => [{ type: "text", text: value }];
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
-function fakeSession({ id = "s1", turn, current } = {}) {
+function fakeSession({ id = "s1", turn, current, send } = {}) {
   const session = {
     sessionId: id,
     permissionModeResult: { success: true, mode: "manual" },
     listeners: new Set(),
     model: { modelId: "auto", fusionTier: "standard" },
     switches: [],
+    sends: [],
     aborts: 0,
     disconnected: false,
     emit: (event) => { for (const listener of session.listeners) listener(event); },
@@ -31,6 +32,7 @@ function fakeSession({ id = "s1", turn, current } = {}) {
     } },
     getEvents: async () => [],
     sendAndWait: (options) => turn(session, options.prompt, options),
+    send: async (options) => { session.sends.push(options); await send?.(session, options); return `u${session.sends.length}`; },
     abort: async () => { session.aborts += 1; },
     disconnect: async () => { session.disconnected = true; },
   };
@@ -986,4 +988,119 @@ test("returns Cancel even when Copilot never settles the turn", async (t) => {
   await api.notify("session/cancel", { sessionId });
   assert.equal((await prompt).stopReason, "cancelled");
   assert.equal((await api.request("session/prompt", { sessionId, prompt: text("Again") })).stopReason, "end_turn");
+});
+
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+};
+
+test("steers a running turn with a prompt sent during it", async (t) => {
+  const running = deferred();
+  const steer = deferred();
+  const session = fakeSession({
+    send: (s, options) => steer.resolve(options),
+    turn: async (s, prompt, { clientTurnId }) => {
+      s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+      s.emit({ type: "assistant.message", data: { messageId: "m1", originatingMessageId: "b", content: "", toolRequests: [{ toolCallId: "t1" }] } });
+      running.resolve();
+      const steered = await steer.promise;
+      s.emit({ type: "user.message", data: { messageId: "c", clientTurnId: steered.clientTurnId } });
+      s.emit({ type: "assistant.message", data: { messageId: "m2", originatingMessageId: "b", content: "Checked A and B" } });
+      s.emit({ type: "assistant.idle", data: {} });
+      return new Promise(() => {});
+    },
+  });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const first = api.request("session/prompt", { sessionId, prompt: text("Check A") });
+  await running.promise;
+  const second = api.request("session/prompt", { sessionId, prompt: text("Also check B") });
+  assert.deepEqual((await Promise.all([first, second])).map(({ stopReason }) => stopReason), ["end_turn", "end_turn"]);
+  assert.deepEqual(session.sends.map(({ prompt, mode }) => ({ prompt, mode })), [{ prompt: "Also check B", mode: "immediate" }]);
+  assert.match(updates.filter(({ sessionUpdate }) => sessionUpdate === "agent_message_chunk").at(-1).content.text, /Checked A and B/);
+});
+
+test("keeps the turn open when Copilot goes idle before it starts the steer", async (t) => {
+  const running = deferred();
+  const steer = deferred();
+  let decision;
+  const session = fakeSession({
+    send: (s, options) => steer.resolve(options),
+    turn: async (s, prompt, { clientTurnId }) => {
+      s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+      s.emit({ type: "assistant.message", data: { messageId: "m1", originatingMessageId: "b", content: "Only A" } });
+      running.resolve();
+      const steered = await steer.promise;
+      s.emit({ type: "assistant.idle", data: {} });
+      setImmediate(async () => {
+        s.emit({ type: "user.message", data: { messageId: "c", clientTurnId: steered.clientTurnId } });
+        s.emit({ type: "assistant.message", data: { messageId: "m2", originatingMessageId: "c", content: "", toolRequests: [{ toolCallId: "t2" }] } });
+        decision = await s.options.permissions.onRequest({ kind: "shell", fullCommandText: "check B", toolCallId: "t2" }, {});
+        s.emit({ type: "assistant.message", data: { messageId: "m3", originatingMessageId: "c", content: "A and B" } });
+        s.emit({ type: "assistant.idle", data: {} });
+      });
+      return { data: { messageId: "m1", content: "Only A" } };
+    },
+  });
+  const { api, updates } = await harness(t, {
+    sessions: [session],
+    setup: (app) => app.onRequest("session/request_permission", () => ({ outcome: { outcome: "selected", optionId: "allow_once" } })),
+  });
+  const { sessionId } = await api.request("session/new", workspace);
+  const first = api.request("session/prompt", { sessionId, prompt: text("Check A") });
+  await running.promise;
+  const second = api.request("session/prompt", { sessionId, prompt: text("Also check B") });
+  assert.deepEqual((await Promise.all([first, second])).map(({ stopReason }) => stopReason), ["end_turn", "end_turn"]);
+  assert.deepEqual(decision, { kind: "approved" });
+  assert.match(updates.filter(({ sessionUpdate }) => sessionUpdate === "agent_message_chunk").at(-1).content.text, /A and B/);
+});
+
+test("asks a prompt to retry while the turn cannot take a steer", async (t) => {
+  let gate;
+  const close = () => { gate = deferred(); };
+  const session = fakeSession({
+    current: (s) => gate?.promise.then(() => s.model) ?? s.model,
+    turn: (s, prompt, { clientTurnId }) => {
+      s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+      s.emit({ type: "assistant.message", data: { messageId: "m", originatingMessageId: "b", content: "Done" } });
+      close();
+      s.emit({ type: "assistant.idle", data: {} });
+      return new Promise(() => {});
+    },
+  });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  close();
+  const first = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  for (let i = 0; i < 5; i += 1) await tick();
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("Before the send") }), /Agent is already processing/);
+  gate.resolve();
+  for (let i = 0; i < 5; i += 1) await tick();
+  await assert.rejects(api.request("session/prompt", { sessionId, prompt: text("After the reply") }), /Agent is already processing/);
+  gate.resolve();
+  assert.equal((await first).stopReason, "end_turn");
+  assert.deepEqual(session.sends, []);
+});
+
+test("ends a steer as cancelled when its turn is cancelled", async (t) => {
+  const running = deferred();
+  const sent = deferred();
+  const session = fakeSession({
+    send: () => sent.resolve(),
+    turn: (s, prompt, { clientTurnId }) => {
+      s.emit({ type: "user.message", data: { messageId: "b", clientTurnId } });
+      running.resolve();
+      return new Promise(() => {});
+    },
+  });
+  const { api } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const first = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  await running.promise;
+  const second = api.request("session/prompt", { sessionId, prompt: text("Also this") });
+  await Promise.race([sent.promise, second]);
+  await api.notify("session/cancel", { sessionId });
+  assert.deepEqual([(await first).stopReason, (await second).stopReason], ["cancelled", "cancelled"]);
 });

@@ -34,6 +34,11 @@ Cancel ==
   /\ s.phase \in {"checking", "writing", "ready", "running", "draining"} /\ ~s.cancelled
   /\ s' = [s EXCEPT !.cancelled = TRUE, !.preflightCancel = s.phase = "checking"]
 
+\* A prompt sent during a running turn steers it and goes to Copilot at once.
+Steer ==
+  /\ s.phase = "running" /\ ~s.cancelled /\ ~s.closing
+  /\ s' = [s EXCEPT !.sentAfterCancel = @ \/ s.cancelled]
+
 RuntimeFinishes ==
   /\ s.phase = "running" /\ ~s.cancelled
   /\ s' = [s EXCEPT !.phase = "draining"]
@@ -75,7 +80,7 @@ LoadMissingFails ==
 
 Next ==
   \/ NewSession \/ StartPrompt \/ WaitForFirstWrite \/ WriteSucceeds \/ WriteFails
-  \/ Send \/ Cancel \/ RuntimeFinishes \/ Finish
+  \/ Send \/ Steer \/ Cancel \/ RuntimeFinishes \/ Finish
   \/ RequestClose \/ FinishClose \/ StartLoad \/ LoadFound
   \/ LoadMissingRecreates \/ LoadMissingFails
 

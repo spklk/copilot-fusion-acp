@@ -29,6 +29,19 @@ Read `README.md` first. Facts below are not obvious from the code.
   the service keeps one client and stops it when idle.
 - Event shapes: `copilot --acp` is the reference for ACP output; capture it with a raw
   stdio client before changing a mapping, rather than guessing.
+- Steering: T3's ACP registry driver (`apps/server/dist/adapter-*.mjs` in `app.asar`, used for
+  both local and registry sources) gives Copilot providers no active steering, and its Copilot
+  flavor has no `steersWithPrompt`, so T3 queues messages sent during a turn.
+  `scripts/t3-steering.mjs` adds a `steersWithPrompt` that reads the adapter's
+  `agentCapabilities._meta["copilot-fusion-acp"].steering`. T3 then sends a second
+  `session/prompt` during the turn, ends its turn on the latest prompt's response, and retries a
+  prompt every second while it fails with a message that starts `Agent is already processing`; it
+  does not steer while a permission or question is pending. Check what a session got in
+  `orchestration_v2_projection_provider_sessions` (`capabilities.turns.supportsActiveSteering`).
+- Copilot steering (live, CLI 1.0.117): `send({ mode: "immediate" })` during a tool call joins the
+  running interaction; during the final reply it starts right after it, with no `assistant.idle`
+  in between. Either way the later answers keep the first message's `originatingMessageId`, and
+  one `assistant.idle` ends both. A steer that reaches an idle session runs as a new run.
 
 ## Copilot questions
 - With a client that advertises `elicitation.form` (T3 does), the session uses
@@ -69,6 +82,10 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
   turn cannot be told apart from that turn's own subagents, so it can still be shown there.
 - When a turn ends on `assistant.idle`, the SDK's own `sendAndWait` stays pending until
   `session.idle` or the session disconnects; it cannot be cancelled, and it does not affect the session.
+- Whether Copilot drops a steer that it has not started when the turn is cancelled is untested; if
+  it runs it, its events arrive between turns, and its permission requests are rejected.
+- The T3 steering patch (`scripts/t3-steering.mjs`) is untested on Windows and Linux, and a T3
+  update removes it.
 
 ## Local notes
 If `AGENTS.local.md` exists, read it before you commit, push or move the clone. It holds
