@@ -82,8 +82,10 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
   turn cannot be told apart from that turn's own subagents, so it can still be shown there.
 - When a turn ends on `assistant.idle`, the SDK's own `sendAndWait` stays pending until
   `session.idle` or the session disconnects; it cannot be cancelled, and it does not affect the session.
-- Whether Copilot drops a steer that it has not started when the turn is cancelled is untested; if
-  it runs it, its events arrive between turns, and its permission requests are rejected.
+- Copilot starts a steer only at its next model request, so a long step, such as one tool call
+  that writes a whole file, delays it with nothing on screen. Cancel drops a steer that Copilot has
+  not started (live, CLI 1.0.128): it never runs and leaves no `user.message`, while T3 still shows
+  it in the cancelled turn, so the user must send it again.
 - The T3 steering patch (`scripts/t3-steering.mjs`) is untested on Windows and Linux, and a T3
   update removes it.
 
