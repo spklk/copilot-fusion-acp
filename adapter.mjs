@@ -493,7 +493,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (!event.agentId && event.type === "user.message" && turn.sent) {
         // Runtimes that do not echo clientTurnId leave it out; then the first message after a send is that send's.
         const echoed = event.data?.clientTurnId;
-        if (turn.steers.delete(echoed ?? (turn.echoless && turn.steers.values().next().value))) {
+        if (turn.steers.delete(echoed ?? (turn.echoless && turn.steers.keys().next().value))) {
           turn.steered.add(event.data?.messageId);
           turn.heldIdle = undefined;
         } else if (!turn.messageId && (echoed === turn.clientTurnId || echoed === undefined)) {
@@ -516,6 +516,8 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       }
     } else if (!event.agentId && event.type === "assistant.message") {
       for (const { toolCallId } of event.data?.toolRequests ?? []) state.foreignTools.add(toolCallId);
+    } else if (!event.agentId && event.type === "user.message") {
+      state.unread?.delete(event.data?.clientTurnId);
     }
     if (event.type === "tool.execution_complete") state.foreignTools.delete(event.data?.toolCallId);
     const stream = turn?.stream ?? (state.idle ??= createTurnStream({
@@ -779,7 +781,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
     if (skillInvocation(prompt, state.skills)) throw new RequestError(-32001, "Agent is already processing a prompt.");
     const outcome = state.running;
     const clientTurnId = crypto.randomUUID();
-    turn.steers.add(clientTurnId);
+    turn.steers.set(clientTurnId, prompt);
     try {
       await state.session.send({ prompt, mode: "immediate", clientTurnId });
     } catch (error) {
@@ -815,7 +817,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         client, sessionId: params.sessionId, cwd: state.cwd, session: state.session, extEvents, shared: state.streams,
         routeLabel: tier ? label : state.model === "auto" ? "Auto" : undefined,
       });
-      state.turn = { stream, steers: new Set(), steered: new Set() };
+      state.turn = { stream, steers: new Map(), steered: new Set() };
       // Copilot can switch models on its own (a refusal or rate-limit fallback, say).
       const before = await unlessCancelled(cancel.signal, state.session.rpc.model.getCurrent());
       if (cancel.signal.aborted) return await cancelled();
@@ -858,6 +860,14 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
         if (!state.turn.reply) throw new Error("Copilot produced no final reply.");
         return { data: state.turn.reply };
       });
+      // Cancel drops the steers Copilot has not started (live), so they go in front of this prompt.
+      const unread = state.unread;
+      state.unread = undefined;
+      if (unread?.size) {
+        message = { ...message, prompt: [...unread.values(), message.prompt].join("\n\n") };
+        stream.notice(`Sent ${unread.size === 1 ? "a message" : `${unread.size} messages`} that Copilot never read before Stop with this one`,
+          [...unread.values()].map((text) => (text.length > 200 ? `${text.slice(0, 200)}…` : text)));
+      }
       const clientTurnId = crypto.randomUUID();
       Object.assign(state.turn, { clientTurnId, sent: true });
       const turn = state.turn;
@@ -907,6 +917,7 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (cancel.signal.aborted) return { stopReason: "cancelled" };
       throw runtimeError(error);
     } finally {
+      if (cancel.signal.aborted && state.turn?.steers.size) state.unread = new Map([...state.unread ?? [], ...state.turn.steers]);
       cancel.abort();
       state.turn = undefined;
       state.cancel = undefined;

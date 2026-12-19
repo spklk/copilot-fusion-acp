@@ -71,6 +71,8 @@ Facts marked *live* were observed with Copilot CLI 1.0.117 and SDK 2.0.4.
   Copilot starts a pending steer does not end the turn, since Copilot then runs the steer as a new
   run (*live*). Nothing is sent once Cancel or Close arrived. Any other prompt during a turn, and a
   skill command, gets `Agent is already processing a prompt.`, which T3 Code retries every second.
+  Cancel drops the steers Copilot has not started (*live*), so their text goes in front of the
+  session's next sent prompt, unless Copilot echoes them between turns after all.
 - Cancel ends the ACP wait at once, and checks after a turn have a deadline, so neither a silent
   runtime nor background work can hold a prompt open.
 

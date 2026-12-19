@@ -85,7 +85,8 @@ Apply every rule in `CODING_STANDARDS.md` to the diff.
 - Copilot starts a steer only at its next model request, so a long step, such as one tool call
   that writes a whole file, delays it with nothing on screen. Cancel drops a steer that Copilot has
   not started (live, CLI 1.0.128): it never runs and leaves no `user.message`, while T3 still shows
-  it in the cancelled turn, so the user must send it again.
+  it in the cancelled turn. The adapter sends it in front of the next prompt, but keeps it only in
+  memory, so it is lost if T3 stops the adapter process first (for example after 30 minutes idle).
 - The T3 steering patch (`scripts/t3-steering.mjs`) is untested on Windows and Linux, and a T3
   update removes it.
 

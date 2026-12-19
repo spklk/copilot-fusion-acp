@@ -1104,3 +1104,40 @@ test("ends a steer as cancelled when its turn is cancelled", async (t) => {
   await api.notify("session/cancel", { sessionId });
   assert.deepEqual([(await first).stopReason, (await second).stopReason], ["cancelled", "cancelled"]);
 });
+
+test("puts a steer Copilot never read before Cancel in front of the next prompt, once", async (t) => {
+  const running = deferred();
+  const sent = deferred();
+  const prompts = [];
+  const session = fakeSession({
+    send: (s, { prompt, clientTurnId }) => {
+      if (prompt === "Read") s.emit({ type: "user.message", data: { messageId: "r", clientTurnId } });
+      if (s.sends.length === 3) sent.resolve();
+    },
+    turn: (s, prompt, { clientTurnId }) => {
+      const n = prompts.push(prompt);
+      s.emit({ type: "user.message", data: { messageId: `b${n}`, clientTurnId } });
+      if (n === 1) {
+        running.resolve();
+        return new Promise(() => {});
+      }
+      s.emit({ type: "assistant.message", data: { messageId: `m${n}`, originatingMessageId: `b${n}`, content: "Done" } });
+      s.emit({ type: "assistant.idle", data: {} });
+      return reply();
+    },
+  });
+  const { api, updates } = await harness(t, { sessions: [session] });
+  const { sessionId } = await api.request("session/new", workspace);
+  const first = api.request("session/prompt", { sessionId, prompt: text("Hi") });
+  await running.promise;
+  const steers = ["Read", "Unread", "Late"].map((value) => api.request("session/prompt", { sessionId, prompt: text(value) }));
+  await Promise.race([sent.promise, ...steers]);
+  await api.notify("session/cancel", { sessionId });
+  assert.deepEqual((await Promise.all([first, ...steers])).map(({ stopReason }) => stopReason), Array(4).fill("cancelled"));
+  // Copilot started this one as Cancel arrived.
+  session.emit({ type: "user.message", data: { messageId: "l", clientTurnId: session.sends.find(({ prompt }) => prompt === "Late").clientTurnId } });
+  assert.equal((await api.request("session/prompt", { sessionId, prompt: text("Next") })).stopReason, "end_turn");
+  assert.equal((await api.request("session/prompt", { sessionId, prompt: text("Then") })).stopReason, "end_turn");
+  assert.deepEqual(prompts.slice(1), ["Unread\n\nNext", "Then"]);
+  assert.ok(updates.some(({ title }) => /never read/.test(title ?? "")));
+});

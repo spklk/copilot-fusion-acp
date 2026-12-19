@@ -125,7 +125,9 @@ patch looks for, the command says so and changes nothing. On Windows, quit T3 Co
 
 The command finds T3 Code Nightly or T3 Code in the usual install locations; set `T3_APP` to the
 app or its `app.asar` to choose another. A message sent while a model check, Cancel or the end of
-a turn is still running, and a skill command, waits until the turn ends, as before.
+a turn is still running, and a skill command, waits until the turn ends, as before. Copilot drops
+a message that you sent during a turn when you press Stop before it reads the message; the adapter
+then sends it in front of your next message, and says so in the thread.
 
 ## Configuration
 
