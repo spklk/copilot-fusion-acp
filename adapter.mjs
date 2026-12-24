@@ -384,12 +384,15 @@ const noticeRetired = (client, sessionId, state, retired) => client.notify("sess
     content: [{ type: "content", content: { type: "text", text: "This session now uses Copilot Fusion Standard. Choose another model from the model menu." } }],
   },
 });
-// Resolves with undefined once `signal` aborts, so a slow runtime call cannot hold Cancel or Close.
 const checkTimeoutMs = 30 * 1000;
-const withDeadline = (promise, ms, message) => new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error(message)), ms);
-  promise.then(resolve, reject).finally(() => clearTimeout(timer));
-});
+const withDeadline = (promise, ms, message, signal) => {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
+  const first = Promise.race([promise, late]);
+  // The timer goes as soon as the wait ends, cancelled or not: left running, it holds the process open.
+  return (signal ? unlessCancelled(signal, first) : first).finally(() => clearTimeout(timer));
+};
+// Resolves with undefined once `signal` aborts, so a slow runtime call cannot hold Cancel or Close.
 const unlessCancelled = (signal, promise) => new Promise((resolve, reject) => {
   const stop = () => resolve(undefined);
   if (signal.aborted) return stop();
@@ -882,8 +885,8 @@ export function fusionAgent(sdk, { selections, noTools = false, trace = () => {}
       if (cancel.signal.aborted) return await cancelled();
       let current;
       try {
-        current = await unlessCancelled(cancel.signal, withDeadline(state.session.rpc.model.getCurrent(), checkTimeoutMs,
-          "Copilot did not report its model in time."));
+        current = await withDeadline(state.session.rpc.model.getCurrent(), checkTimeoutMs,
+          "Copilot did not report its model in time.", cancel.signal);
       } catch (error) {
         stream.notice("Could not check which model Copilot used for this turn", [error.message], "failed");
       }
